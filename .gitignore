@@ -1,0 +1,21 @@
+# Godot 4+ specific ignores
+.godot/
+/android/
+
+# Binaries / tools - excluded to stay under GitHub 100MB limit
+*.exe
+Godot_v4.7.2-stable_win64.exe
+assets/vehicles/opencode-desktop-win-x64.exe
+
+# Exported web build (regenerable, 100MB+)
+von-city.html
+von-city.js
+von-city.wasm
+von-city.pck
+von-city.audio.worklet.js
+von-city.audio.position.worklet.js
+
+# Python caches
+__pycache__/
+*.pyc
+*.pyo

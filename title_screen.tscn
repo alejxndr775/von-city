@@ -1,0 +1,116 @@
+[gd_scene format=3]
+
+[ext_resource type="Script" uid="uid://dgy7jym8rk2xl" path="res://title_screen.gd" id="1"]
+[ext_resource type="Texture2D" uid="uid://b70nmo7hbxjmu" path="res://assets/godot_logo_text.svg" id="2"]
+[ext_resource type="Texture2D" uid="uid://bl6j3258afom2" path="res://assets/von_city_logo.svg" id="3"]
+[ext_resource type="AudioStream" uid="uid://d24m4lrtwvpat" path="res://assets/music/title.mp3" id="4"]
+[ext_resource type="Texture2D" uid="uid://cmgxiq55th5u4" path="res://assets/music/music_credit.svg" id="5"]
+
+[sub_resource type="SystemFont" id="SystemFont_madewith"]
+
+[sub_resource type="FontVariation" id="FontVariation_madewith"]
+base_font = SubResource("SystemFont_madewith")
+spacing_glyph = 14
+
+[node name="TitleScreen" type="Control"]
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+script = ExtResource("1")
+
+[node name="Background" type="ColorRect" parent="."]
+layout_mode = 1
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+color = Color(0, 0, 0, 1)
+
+[node name="SplashCenter" type="CenterContainer" parent="."]
+layout_mode = 1
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+
+[node name="SplashVBox" type="VBoxContainer" parent="SplashCenter"]
+layout_mode = 2
+theme_override_constants/separation = 8
+
+[node name="MadeWith" type="Label" parent="SplashCenter/SplashVBox"]
+layout_mode = 2
+theme_override_colors/font_color = Color(1, 1, 1, 1)
+theme_override_fonts/font = SubResource("FontVariation_madewith")
+theme_override_font_sizes/font_size = 28
+text = "MADE WITH"
+horizontal_alignment = 0
+
+[node name="SplashLogo" type="TextureRect" parent="SplashCenter/SplashVBox"]
+layout_mode = 2
+texture = ExtResource("2")
+expand_mode = 1
+stretch_mode = 5
+
+[node name="TitleCenter" type="CenterContainer" parent="."]
+visible = false
+layout_mode = 1
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+
+[node name="VBox" type="VBoxContainer" parent="TitleCenter"]
+layout_mode = 2
+alignment = 1
+theme_override_constants/separation = 24
+
+[node name="GameLogo" type="TextureRect" parent="TitleCenter/VBox"]
+layout_mode = 2
+texture = ExtResource("3")
+expand_mode = 1
+stretch_mode = 5
+
+[node name="StartButton" type="Button" parent="TitleCenter/VBox"]
+custom_minimum_size = Vector2(220, 52)
+layout_mode = 2
+size_flags_horizontal = 4
+theme_override_font_sizes/font_size = 24
+text = "Start"
+
+[node name="StatusLabel" type="Label" parent="TitleCenter/VBox"]
+layout_mode = 2
+horizontal_alignment = 1
+theme_override_colors/font_color = Color(1, 1, 1, 1)
+theme_override_font_sizes/font_size = 18
+
+[node name="Music" type="AudioStreamPlayer" parent="."]
+stream = ExtResource("4")
+
+[node name="MusicCredit" type="HBoxContainer" parent="."]
+visible = false
+layout_mode = 1
+offset_left = 16.0
+offset_top = 16.0
+offset_right = 600.0
+offset_bottom = 48.0
+theme_override_constants/separation = 16
+mouse_filter = 2
+
+[node name="CreditIcon" type="TextureRect" parent="MusicCredit"]
+custom_minimum_size = Vector2(24, 24)
+layout_mode = 2
+texture = ExtResource("5")
+expand_mode = 1
+stretch_mode = 5
+
+[node name="CreditLabel" type="Label" parent="MusicCredit"]
+layout_mode = 2
+theme_override_colors/font_color = Color(1, 1, 1, 1)
+theme_override_font_sizes/font_size = 24
+text = "FEX - Subways Of Your Mind (Instrumental)"
+vertical_alignment = 1
