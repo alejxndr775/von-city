@@ -1745,7 +1745,7 @@ class CityBuilder:
                         (fx + 9000.0, fy))
         self.poi_bus("B1", fx + 9000.0, fy)
 
-        # ---- P14 VON CORRECTIONAL (PRISON_C, ex-D4 east) ----
+        # ---- P14 VON CORRECTIONAL gate (PRISON_C, ex-D4 east) ----
         px, py = PRISON_C
         self.add_building(legacy.rect_pts(px, py - 2500.0, 3000.0, 1400.0),
                           320.0, "down", force=True)
@@ -1760,31 +1760,32 @@ class CityBuilder:
         for sx, sy in ((-7000.0, -6500.0), (7000.0, -6500.0)):
             self.add_building(legacy.rect_pts(px + sx, py + sy, 600.0, 600.0),
                               500.0, "down", force=True)
-        wx, wy = 11000.0, 8000.0  # wall ring inset inside the 15k/11k box
-        x0, x1, y0, y1 = px - wx, px + wx, py - wy, py + wy
-        gate = 1200.0
-        wall = []
-        x = x0
-        while x <= x1:
-            wall.append((x, y0))
-            if abs(x - px) > gate / 2.0:
-                wall.append((x, y1))
-            x += 700.0
-        y = y0 + 700.0
-        while y < y1:
-            wall.append((x0, y))
-            wall.append((x1, y))
-            y += 700.0
-        for qx, qy in wall:
+        # Two gate signs flanking the prison spur at mid-spur (gate_p ==
+        # PRISON_C in build_v4_access_roads), never at the detach point:
+        # one stopsign + one keepright (build_X row 5). The old ~70-panel
+        # donotenter wall ring is gone: it drew a DNE rectangle N of
+        # downtown and 4 panels sat in road 208 asphalt (gate failure A).
+        # The spur runs N-S through (px, py), so the signs step out in x;
+        # each nudges outward until road_clear >= 260 (failure-A gate).
+        for pid, slices, radius, foot, side in (
+                ("stopsign", list(legacy.STOP_SLICES), 30.0,
+                 [160.0, 60.0], 1.0),
+                ("keepright", list(legacy.KEEPRIGHT_SLICES), 20.0,
+                 [190.0, 36.0], -1.0)):
+            q = (px + side * 950.0, py)
+            for lateral in (950.0, 1200.0, 1500.0):
+                cand = (px + side * lateral, py)
+                if self.road_clear(cand) >= 260.0:
+                    q = cand
+                    break
             self.record_prop(
-                {"pos": [qx, qy], "id": "donotenter", "rot": 0.0, "hscale": 1.0,
-                 "slices": list(legacy.DONOTENTER_SLICES), "radius": 30.0,
-                 "foot": [160.0, 60.0]}, dedupe=200.0)
-        for sx in (-900.0, 900.0):
-            self.record_prop(
-                {"pos": [px + sx, y1], "id": "stopsign", "rot": 0.0,
-                 "hscale": 1.0, "slices": list(legacy.STOP_SLICES),
-                 "radius": 30.0, "foot": [160.0, 60.0]}, dedupe=200.0)
+                {"pos": [q[0], q[1]], "id": pid, "rot": 0.0,
+                 "hscale": 1.0, "slices": slices, "radius": radius,
+                 "foot": foot}, dedupe=200.0)
+        # Door stays at the old south-gate coordinate so Agent 1's
+        # keep-junctions->=1300-px contract is unchanged (gate failure A
+        # moves signs only, not the recorded door).
+        y1 = py + 8000.0
         self.poi_record("P14", "prison", px, py, 22000.0, 16000.0,
                         (px, y1 - 1500.0))
 
