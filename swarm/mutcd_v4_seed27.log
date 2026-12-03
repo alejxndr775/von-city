@@ -1,0 +1,21 @@
+MUTCD audit: new_city.json
+  roads=215 junctions~278 stops=272 uncovered=11 dark=0
+  [WARN] M3 road 171 lanes=2 has no sidewalk (ped access) (fixable)
+  [WARN] M3 road 172 lanes=2 has no sidewalk (ped access) (fixable)
+  [WARN] M3 road 173 lanes=2 has no sidewalk (ped access) (fixable)
+  [WARN] M3 road 174 lanes=2 has no sidewalk (ped access) (fixable)
+  [WARN] M3 road 175 lanes=2 has no sidewalk (ped access) (fixable)
+  [WARN] M3 road 176 lanes=2 has no sidewalk (ped access) (fixable)
+  [WARN] M3 road 177 lanes=2 has no sidewalk (ped access) (fixable)
+  [WARN] M3 road 178 lanes=2 has no sidewalk (ped access) (fixable)
+  [WARN] M3 road 179 lanes=2 has no sidewalk (ped access) (fixable)
+  [WARN] M3 road 180 lanes=2 has no sidewalk (ped access) (fixable)
+  [WARN] M3 road 181 lanes=2 has no sidewalk (ped access) (fixable)
+  [WARN] M3 road 208 lanes=2 has no sidewalk (ped access) (fixable)
+  [WARN] M5 11/278 public junctions lack stop/yield within 2000px (no clear right-shoulder placement for the residue) (fixable)
+  [WARN] M7 panel-sign coverage gaps: {'speed25': 2, 'speed35': 1} (roads=3; auto speed/median only, no auto DNE) (fixable)
+  [INFO] E1 Part 4 signals: 0 signal heads in map; multi-lane junctions rely on pairwise yield (needs engine work) (engine)
+  [INFO] E2 Part 2 signs: panel set now covers R1-2/R2-1/R5-1/R6-1/R4-7; still missing lane-use arrows, parking/bike/school/rail/guide signs (needs engine + schema work) (engine)
+  [INFO] E3 3B.09: left edge of divided/one-way must be yellow (shader uses white both sides) (engine)
+  [INFO] E4 2A.21: signs not retroreflective; pools capped at 16 (engine)
+  => 0 FAIL 14 WARN => UP TO CODE

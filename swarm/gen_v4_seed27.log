@@ -1,0 +1,9 @@
+  detached street component: 1 roads ['midtown']
+  detached street component: 1 roads ['midtown']
+street graph: 215 roads, 3 components, pruned 2 orphans
+roads: 215 grid blocks: 213
+buildings: 1061 floors: 578
+props: 3442 rejected: {'rejected_road': 184, 'rejected_overlap': 305, 'rejected_island': 3, 'rejected_reserve': 1, 'clipped_roads': 0, 'rejected_floors': 30, 'rejected_road_reserve': 6, 'pruned_orphan_roads': 2, 'shore_slabs': 5}
+road signs: 354 fields changed, 271 stop/yield panels added
+wrote new_city.json: 215 roads, 1061 buildings, 578 floors, 3784 props
+landmarks: {'CIVIC SQUARE': [0, 0], 'METROPOLITAN PARK': [-47000, -56500], 'STADIUM': [20000, 72000], 'PORT OF VON': [-174000, 30000], 'REGIONAL AIRPORT': [183000, -43000], 'ROAD CIRCUIT': [170000, -120000], 'LAKE DISTRICT': [-70000, -150000], 'SOUTHHAVEN': [22483, 164634], 'NORTHWICK': [95012, -183647], 'VON FAIR': [35000, 45000], 'STARLITE DRIVE-IN': [100000, -65000], 'SEAVIEW RESORT': [95000, 118250]}
