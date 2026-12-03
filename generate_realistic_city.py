@@ -270,10 +270,11 @@ class CityBuilder:
         self.coast_paths = {}
         self.settlements = []
         self.field_regions = []
+        self._shore_edges = None
         self.stats = {"rejected_road": 0, "rejected_overlap": 0,
                       "rejected_island": 0, "rejected_reserve": 0,
                       "clipped_roads": 0, "rejected_floors": 0,
-                      "rejected_road_reserve": 0}
+                      "rejected_road_reserve": 0, "rejected_shore": 0}
 
     # ---------------------------------------------------------- reservations
     def in_airport(self, p, pad=0.0):
@@ -344,6 +345,110 @@ class CityBuilder:
                 return False
         return True
 
+    def shore_distance(self, p):
+        """True nearest-shore distance from the baked main-island ring.
+
+        build_coastal_roads lays its centerline from radial ray_hit() readings,
+        but a radial clearance is not a true clearance in a concave bay: the
+        nearest water can sit far off the CENTER ray (v4 gate B: two coast_rural
+        arcs dipped to ~100-200 px mid-run while every radial sample read
+        6500+). Every coastal / seaward point is proven against the real ring
+        edges instead, exactly the way eyesore_audit/audit_island.py measures
+        it (half = width/2 + 60 must clear the waterline).
+        """
+        if self._shore_edges is None:
+            isl = self.island
+            self._shore_edges = list(zip(isl, isl[1:] + isl[:1]))
+        best = float("inf")
+        for a, b in self._shore_edges:
+            if max(a[0], b[0]) < p[0] - best or \
+                    min(a[0], b[0]) > p[0] + best or \
+                    max(a[1], b[1]) < p[1] - best or \
+                    min(a[1], b[1]) > p[1] + best:
+                continue
+            best = min(best, legacy.dist_point_polyline(p[0], p[1], [a, b]))
+        return best
+
+    def push_landward(self, p, half, extra=1400.0):
+        """Walk a shore-tight point toward CENTER until its asphalt clears.
+
+        `half` is the audit half-width (width/2 + 60, parking bays included);
+        `extra` is the end-trim margin add_road() pulls fresh shore cuts back
+        by, so a pushed centerline also survives the trim. Endpoints are never
+        passed here (see shore_safe_path): attach points stay put.
+        """
+        need = half + extra
+        p = (float(p[0]), float(p[1]))
+        for _ in range(60):
+            d = self.shore_distance(p)
+            if d >= need or not self.on_island(p):
+                break
+            inward = unit(sub2(CENTER, p))
+            p = add2(p, mul2(inward, (need - d) + 500.0))
+        return p
+
+    def shore_safe_path(self, pts, half, extra=1400.0):
+        """Landward-corrected copy of a coastal path (endpoints untouched).
+
+        Interior samples are pushed landward, then long spans are midpoint
+        checked (up to 4 adaptive rounds): a straight chord between two clear
+        soundings can still cut a bay corner, so a tight midpoint is pushed
+        too and spliced in. Keeps the discontinuous-coast shape: gateways and
+        T-junction ends never move, only the water-side bow does.
+        """
+        pts = [tuple(p) for p in pts]
+        for i in range(1, len(pts) - 1):
+            pts[i] = self.push_landward(pts[i], half, extra)
+        for _ in range(4):
+            out = [pts[0]]
+            added = False
+            for a, b in zip(pts, pts[1:]):
+                mid = mul2(add2(a, b), 0.5)
+                if dist(a, b) > 2000.0 and self.on_island(mid) and \
+                        self.shore_distance(mid) < half + extra:
+                    out.append(self.push_landward(mid, half, extra))
+                    added = True
+                out.append(b)
+            pts = out
+            if not added:
+                break
+        return pts
+
+    def _shore_clear_pieces(self, run, half):
+        """Split a clipped run where its asphalt would cross the waterline.
+
+        add_road()'s clip keeps centerlines on land, but a mid-run bow can
+        still sit closer than `half` (audit_island rule) to the shore. Runs
+        whose midpoint provably clears (shore bow-tie bound) pass through
+        untouched; the rest are dense-sampled at 700 px and only the clear
+        stretches survive, so the coast stays discontinuous and no road
+        file ever carries wet asphalt.
+        """
+        total = sum(dist(a, b) for a, b in zip(run, run[1:]))
+        mid = run[len(run) // 2]
+        if self.shore_distance(mid) >= total * 0.5 + half:
+            return [run]
+        samples = [run[0]]
+        for a, b in zip(run, run[1:]):
+            length = dist(a, b)
+            count = max(1, int(math.ceil(length / 700.0)))
+            for k in range(1, count + 1):
+                t = k / count
+                samples.append((a[0] + (b[0] - a[0]) * t,
+                                a[1] + (b[1] - a[1]) * t))
+        pieces = []
+        cur = []
+        for p in samples:
+            if self.on_island(p) and self.shore_distance(p) >= half:
+                cur.append(p)
+            else:
+                if len(cur) >= 2:
+                    pieces.append(cur)
+                cur = []
+        if len(cur) >= 2:
+            pieces.append(cur)
+        return pieces
+
     # ---------------------------------------------------------- roads
     def add_road(self, points, width=LOCAL_W, lanes=2, center="double_yellow",
                  divider="none", sidewalk="both", sidewalk_w=390.0,
@@ -386,32 +491,51 @@ class CityBuilder:
                 return -1
             if len(runs) != 1 or len(runs[0]) != len(clean):
                 self.stats["clipped_roads"] += 1
+        # The clip above keeps centerlines on land, but a mid-run bow can
+        # still sit closer than half the asphalt to the shore (v4 gate B).
+        # Prove every run against the audit rule and keep only the clear
+        # stretches; split coasts stay discontinuous.
+        half_audit = full_width * 0.5 + ROAD_SHOULDER
         first = -1
         for run in runs:
             run = [tuple(p) for p in run]
             if len(run) < 2 or dist(run[0], run[-1]) < 1.0:
                 continue
-            # Clipping to the waterline alone would leave half the asphalt in
-            # the sea. Pull newly created shore endpoints back by the road's
-            # own half-width plus a shoulder; untouched junction ends stay put.
-            trim = full_width * 0.5 + ROAD_SHOULDER + 1400.0
-            if dist(run[0], clean[0]) > 1.0:
-                run[0] = add2(run[0], mul2(unit(sub2(run[1], run[0])),
-                                                min(trim, dist(run[0], run[1]) * 0.45)))
-            if dist(run[-1], clean[-1]) > 1.0:
-                run[-1] = add2(run[-1], mul2(unit(sub2(run[-2], run[-1])),
-                                                  min(trim, dist(run[-2], run[-1]) * 0.45)))
-            # A clipped road must still have measurable length, not just two
-            # nearly coincident shoreline intersection samples.
-            if sum(dist(a, b) for a, b in zip(run, run[1:])) < 120.0:
+            pieces = self._shore_clear_pieces(run, half_audit)
+            if not pieces:
+                self.stats["rejected_shore"] += 1
                 continue
-            self.roads.append(legacy.road_entry(
-                run, full_width, lanes, center, divider, sidewalk, sidewalk_w,
-                layer=layer, bridge=bridge, sharp=sharp, oneway=oneway,
-                oneway_dir=oneway_dir, parking=parking))
-            self.roles.append(role)
-            if first < 0:
-                first = len(self.roads) - 1
+            kept = sum(sum(dist(a, b) for a, b in zip(p, p[1:]))
+                       for p in pieces)
+            whole = sum(dist(a, b) for a, b in zip(run, run[1:]))
+            if len(pieces) != 1 or kept < whole - 1.0:
+                self.stats["clipped_roads"] += 1
+            for piece in pieces:
+                piece = [tuple(p) for p in piece]
+                if len(piece) < 2 or dist(piece[0], piece[-1]) < 1.0:
+                    continue
+                # Clipping to the waterline alone would leave half the asphalt
+                # in the sea. Pull newly created shore endpoints back by the
+                # road's own half-width plus a shoulder; untouched junction
+                # ends stay put.
+                trim = half_audit + 1400.0
+                if dist(piece[0], clean[0]) > 1.0:
+                    piece[0] = add2(piece[0], mul2(unit(sub2(piece[1], piece[0])),
+                                                   min(trim, dist(piece[0], piece[1]) * 0.45)))
+                if dist(piece[-1], clean[-1]) > 1.0:
+                    piece[-1] = add2(piece[-1], mul2(unit(sub2(piece[-2], piece[-1])),
+                                                     min(trim, dist(piece[-2], piece[-1]) * 0.45)))
+                # A clipped road must still have measurable length, not just
+                # two nearly coincident shoreline intersection samples.
+                if sum(dist(a, b) for a, b in zip(piece, piece[1:])) < 120.0:
+                    continue
+                self.roads.append(legacy.road_entry(
+                    piece, full_width, lanes, center, divider, sidewalk,
+                    sidewalk_w, layer=layer, bridge=bridge, sharp=sharp,
+                    oneway=oneway, oneway_dir=oneway_dir, parking=parking))
+                self.roles.append(role)
+                if first < 0:
+                    first = len(self.roads) - 1
         return first
 
     def add_arc_path(self, points, arc_segments=4, **kwargs):
@@ -572,6 +696,14 @@ class CityBuilder:
                 pts.append((CENTER[0] + direction[0] * radius,
                             CENTER[1] + direction[1] * radius))
             pts.append(p1)
+            # A radial ray_hit clearance is not a true clearance in a concave
+            # bay (v4 gate B: arcs dipped to ~100-200 px mid-run while every
+            # radial sample read 6500+). Prove every sample against the real
+            # ring and bow the path landward; gateways stay put so the coast
+            # stays discontinuous and attached. Half covers a rolled parking
+            # bay too, so the asphalt clears even where bays spawn.
+            pts = self.shore_safe_path(
+                pts, COLLECTOR_W * 0.5 + ROAD_SHOULDER + PARKING_LANE_W)
             role = "coast_resort" if k in (0, 1) else "coast_rural"
             self.add_arc_path(pts, arc_segments=4, width=COLLECTOR_W,
                               lanes=2, center="double_yellow", divider="none",
@@ -1005,6 +1137,10 @@ class CityBuilder:
                             < 3000.0:
                         blocked = True
                         break
+                    if self.shore_distance(p) < ARTERIAL_W * 0.5 + \
+                            ROAD_SHOULDER + 1400.0:
+                        blocked = True
+                        break
                 if blocked:
                     break
             if not blocked:
@@ -1114,24 +1250,29 @@ class CityBuilder:
         self.add_road(inner, ARTERIAL_W, 4, "double_yellow", "median",
                       "both", 390.0, role="arterial", sharp=False, parking=0.0)
         # Outer leg: gateway outer to the resort gateway, pushed outside the
-        # beltway (never an at-grade highway crossing).
+        # beltway (never an at-grade highway crossing), then proven against
+        # the true shoreline like the coastal drives (audit rule).
         outer = self.chord_outside_ring(tuple(gw["outer"]), resort_gw)
+        outer = self.shore_safe_path(
+            outer, ARTERIAL_W * 0.5 + ROAD_SHOULDER)
         self.add_road(outer, ARTERIAL_W, 4, "double_yellow", "median",
                       "both", 390.0, role="arterial", sharp=False, parking=0.0)
         # Resort loop: two collector legs from the gateway to the beachfront
         # (T-junction pair); the loop never extends into a beach through-road.
         for x in (91500.0, 98500.0):
-            self.add_road([resort_gw, (x, 116500.0),
-                           (x, 122000.0), (x, 124500.0)],
-                          COLLECTOR_W, 2, "double_yellow", "none",
+            leg = self.shore_safe_path(
+                [resort_gw, (x, 116500.0), (x, 122000.0), (x, 124500.0)],
+                COLLECTOR_W * 0.5 + ROAD_SHOULDER + PARKING_LANE_W)
+            self.add_road(leg, COLLECTOR_W, 2, "double_yellow", "none",
                           "both", 390.0, role="coast_resort", sharp=False,
                           parking=PARKING_LANE_W)
         # Beachfront street: bounded stub with parking both curbs.
         # Discontinuous coast (ruling 7); the no-centerline-south-of-shore
         # rule is automatic in add_road (half-width + 60 + 1400 trim).
-        self.add_road([(84000.0, 124500.0), (95000.0, 124500.0),
-                       (106000.0, 124300.0)],
-                      LOCAL_W, 2, "double_yellow", "none",
+        beach = self.shore_safe_path(
+            [(84000.0, 124500.0), (95000.0, 124500.0), (106000.0, 124300.0)],
+            LOCAL_W * 0.5 + ROAD_SHOULDER + PARKING_LANE_W)
+        self.add_road(beach, LOCAL_W, 2, "double_yellow", "none",
                       "both", 390.0, role="coast_resort", sharp=False,
                       parking=PARKING_LANE_W)
 
