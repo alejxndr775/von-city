@@ -4,7 +4,7 @@ This is the working map for this repository: what the game is, where things live
 run/build it, and the conventions to follow. It is written for AI coding agents and humans.
 Keep it current (see [Maintenance](#maintenance-keep-this-file-current)).
 
-_Last verified: 2026-12-03 against the current working tree (latest commit `f0e581e`, with
+_Last verified: 2026-12-03 against the current working tree (latest commit `fb2a07b` plus the v4 map ship: `new_city.json` → `large_city.json` swap, with
 substantial uncommitted work present, including the corner-bulb margin fix (bulb extends
 past the bite by half the strip width + one sample step), the road 168 tip trim to road 98
 and the road 99 → 1680 width match at the 97 elbow (`DEFAULT_MAP_VERSION` 13 → 14),
@@ -208,12 +208,13 @@ footprints plus squash/crumple, bullet dimples, shove/blast dents; bullet hits o
 dented body via `dent_parked_car`, and the freeing hit dents the spawned slider via a pending dent in `knock_parked_car`).
 The parked-car hijack pass adds `hijack_minigame.gd` (3-stage timing-bar lockpick on F/CAR next to a curb-parked car: `City.steal_parked_car` + `Traffic.spawn_stolen_car` steal the slot into a claimed car on success).
 The road-render repair pass fixes the parking-lane paint offset (`_ribbon` now masks at `hw - parking`), unconditional curb-skirt tests near junctions, zero-shoulder helper fillets, lifted continuation patches, narrow-lane corner radii, cleaned-centerline mask corridors, junction-disc floor clipping, capped utility spans with single-wire armless stacks, surface-aware fallen poles/signs on decks, narrow-median paint guard, across-aware manual-zebra parking clearance, and headless-lamp suppression.
-The v4 map validation gate ran `DEFAULT_MAP_VERSION` 14 → 15 and a seed-27 candidate
-(`new_city.json`: 215 roads / 1061 buildings / 578 floors / 3784 props with VON FAIR,
-STARLITE DRIVE-IN, SEAVIEW RESORT): CONDITIONAL FAIL — two shoreline roads + two
-boardwalk slabs + ten on-asphalt props (six centerline lamps, four DNE) and a 70-sign
-DNE ring filed back to builders in `swarm/build_V_validation.md`; `large_city.json`
-not replaced.
+The v4 map validation gate ran `DEFAULT_MAP_VERSION` 14 → 15 and shipped the seed-27
+candidate (`new_city.json` → `large_city.json`: 218 roads / 1061 buildings / 578 floors /
+3823 props with VON FAIR, STARLITE DRIVE-IN, SEAVIEW RESORT, prison and outlets POIs):
+round 1 was CONDITIONAL FAIL (two shoreline roads + two boardwalk slabs + ten on-asphalt
+props and a 70-sign DNE ring, filed back in `swarm/build_V_validation.md`); the four
+generator fixes re-gated to a PASS (island 0, props-on-roads 0, MUTCD 0 FAIL / 14 WARN,
+1-component graph 24/24) and the swap shipped.
 Update this line whenever the file is re-verified._
 
 ## What this game is
@@ -390,7 +391,7 @@ All paths are relative to the repository root.
 
 | Path | What it does |
 | --- | --- |
-| `large_city.json` | **Shipped default city map** (`res://large_city.json`), loaded on first boot. Schema `version: 8`, `_meta.map_version: 14`; produced by `generate_realistic_city.py --road-signs` at **1× world scale** (props keep their authored size) plus three hand fixes: road 168's west tip trimmed to road 98's centerline (was a ~1340 px overshoot paving the sidewalk), road 99 narrowed 2160 → 1680 to match road 97 at their shared 90° elbow (removes the 480 px butt lip / travel squeeze 1440 → 960) with both kink ends un-sharpened, and the corner-bulb margin fix below closing the grass notch at every junction. Current shipped content: 231 roads (32 with a 360 px curb parking bay per side; ~2,600 parked cars at runtime), 1,498 buildings, 608 floors and 4,102 props (including 327 stop signs), with a single connected public road graph (the one-way race pit joins the circuit). `_meta.landmarks` drives the preview labels and the tour/bench spots. |
+| `large_city.json` | **Shipped default city map** (`res://large_city.json`), loaded on first boot. Schema `version: 8`, `_meta.map_version: 15`; produced by `generate_realistic_city.py --road-signs --seed 27` at **1× world scale** (props keep their authored size), pure generator output with no hand fixes. Current shipped content: 218 roads (36 with a 360 px curb parking bay per side; ~2,300 parked cars at runtime), 1,061 buildings, 578 floors and 3,823 props (276 stop signs + 12 keep-rights, 275 stop/yield panels), with a single connected public road graph (the one-way race pit joins the circuit). POIs beyond the civic core: VON FAIR (35000, 45000), STARLITE DRIVE-IN (100000, -65000), SEAVIEW RESORT (95000, 118250), prison (18000, -82000) and outlets (105000, 78000). `_meta.landmarks` drives the preview labels and the tour/bench spots. |
 | `assets/island_shape.svg` | Island shoreline artwork (an archipelago: one large main island, one long southeast island and four islets) baked into `island_shape.gd`; the same artwork is kept as `new_island_shape.svg` at the project root. |
 | `assets/objects/` | Prop slice SVGs (`pt-*` palms, `st-*` avenue lamps, `sl-*` streetlights, `up-*` utility poles), the decorative ground-foliage art (`foliage_fern.svg`, `foliage_shrub.svg`, `foliage_grass.svg`), bullet sprite, and `palmtree.txt` / `avenuelamp.txt` / `streetlight.txt` Scratch slice exports. |
 | `assets/actors/` | Player body/head/hands, REDNECK1 body/head/shadow, crosshair, muzzle flash, gun/hand art, weapon sounds. The legacy `PricedownBL.otf` remains but is no longer loaded. |
@@ -450,11 +451,11 @@ All paths are relative to the repository root.
   `%APPDATA%\Godot\app_userdata\<project user dir>\`). The map editor saves with `F5` and
   loads with `F9`; the game also loads it automatically on boot.
 - **Versioning:** `city.gd` stamps `_meta.map_version` (currently `DEFAULT_MAP_VERSION = 15`,
-  raised for the v4 map candidate: 215 roads / 1061 buildings / 578 floors / 3784 props with
-  VON FAIR, STARLITE DRIVE-IN and SEAVIEW RESORT POIs; `generate_realistic_city.py`
-  `MAP_VERSION` is 15 to match. Validation (`swarm/build_V_validation.md`, seed 27) is
-  CONDITIONAL FAIL — island/prop audits and a 70-sign DNE ring filed back — so the shipped
-  `large_city.json` stays at v14 until the fixed candidate ships) and writes schema `version: 8`.
+  raised for the shipped v4 map: 218 roads / 1061 buildings / 578 floors / 3823 props with
+  VON FAIR, STARLITE DRIVE-IN, SEAVIEW RESORT, prison and outlets POIs; `generate_realistic_city.py`
+  `MAP_VERSION` is 15 to match. Validation (`swarm/build_V_validation.md`, seed 27) re-gated to
+  PASS after the four generator fixes, and the candidate replaced the shipped
+  `large_city.json`) and writes schema `version: 8`.
   A save older than
   `DEFAULT_MAP_VERSION` is backed up to
   `von_city_map.json.pre_v<version>.bak` rather than deleted, so a new shipped map is not
@@ -1717,11 +1718,11 @@ There is no automated test suite. Reasonable checks:
 3. For map-load cost, run `profile_load.gd` headless (append `-- res://large_city.json` to
    profile the shipped island; the default is Detroit). It loads exactly one map (it turns
    off `City.autoload_default`) and prints per-phase timings (`get_road_frame` phases,
-   ribbon/sidewalk/median/crosswalk passes) plus the city build total. On the 2026-11-28
-   working tree the measured headless `TOTAL` for the 1× `large_city.json` is ~29 s
-   (231 roads / 1,498 buildings / 608 floors / 4,102 props, 397 junctions / 828 zebras,
-   2,593 parked-car slots) and
-   `road_path_probe.gd` reports a single connected graph with 24/24 routes. For traffic
+   ribbon/sidewalk/median/crosswalk passes) plus the city build total. On the 2026-12-03
+   ship working tree the measured headless `TOTAL` for the 1× `large_city.json` is ~17 s
+   (218 roads / 1,061 buildings / 578 floors / 3,823 props, 340 junctions / 672 zebras,
+   2,348 parked-car slots) and
+   `road_path_probe.gd` reports a single connected graph (873 nodes / 1167 edges) with 24/24 routes. For traffic
    invariants, run
    `traffic_probe.gd`. A quick pedestrian check:
    after the build, confirm the `Pedestrians` node reports routes/spots and that walker
@@ -1842,9 +1843,10 @@ There is no automated test suite. Reasonable checks:
 - **Bundled binaries are not in git.** A fresh clone has no Godot executable, no exported
   `.exe`/`.pck`, and no `von-city.html`. Do not assume they exist.
 - **The current tree has untracked source/data.** At the time of writing, files such as
-  `large_city.json`, `mobile_controls.gd`, `vehicle_audio.gd` and several dev tools are
-  present but untracked. If they are not committed, a fresh clone will lack the default map
-  and those systems; check `git status` before assuming a clone is complete.
+  `mobile_controls.gd`, `vehicle_audio.gd` and several dev tools are
+  present but untracked. (`large_city.json` / `large_city_preview.png` ship tracked since
+  the v4 map commit.) If the remaining files are not committed, a fresh clone will lack
+  those systems; check `git status` before assuming a clone is complete.
 - **Map scale vs actor/prop scale.** The shipped map and island run at 1×, and prop
   instances (palms/lamps/signs) and actors/vehicles keep their authored size, so
   everything matches: a 2-lane street's painted carriageway is ~960 px (1680 px of asphalt

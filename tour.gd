@@ -1,22 +1,27 @@
 extends Node
 ## Screenshot tour: loads main.tscn, teleports the player to stops across
-## the Detroit map, captures the viewport to PNG, then quits.
+## the procedural island, captures the viewport to PNG, then quits.
 ## Run: Godot_v4.7.2-stable_win64.exe --path . res://tour.tscn --resolution 1280x720
 
 const OUT_DIR := "tour_shots"
 const STOPS := [
-	{"name": "center_campus", "pos": Vector2(0, 0), "zoom": 0.296},
-	{"name": "center_wide", "pos": Vector2(0, 0), "zoom": 0.03},
-	{"name": "nw", "pos": Vector2(-40000, -25000), "zoom": 0.296},
-	{"name": "ne", "pos": Vector2(35000, -25000), "zoom": 0.296},
-	{"name": "sw", "pos": Vector2(-40000, 25000), "zoom": 0.296},
-	{"name": "se", "pos": Vector2(35000, 25000), "zoom": 0.296},
-	{"name": "west_wide", "pos": Vector2(-45000, 0), "zoom": 0.05},
-	{"name": "east_wide", "pos": Vector2(40000, 0), "zoom": 0.05},
-	{"name": "fold", "pos": Vector2(-38200, 21900), "zoom": 0.296},
-	{"name": "fold_wide", "pos": Vector2(-39500, 24500), "zoom": 0.05},
-	{"name": "band", "pos": Vector2(3000, -5400), "zoom": 0.296},
-	{"name": "avenue", "pos": Vector2(0, -5000), "zoom": 0.296},
+	{"name": "spawn_plaza", "pos": Vector2(0, 0), "zoom": 0.24},
+	{"name": "spawn_wide", "pos": Vector2(0, 0), "zoom": 0.045},
+	{"name": "downtown", "pos": Vector2(0, 0), "zoom": 0.060},
+	{"name": "metropolitan_park", "pos": Vector2(-47000, -56500), "zoom": 0.09},
+	{"name": "stadium", "pos": Vector2(20000, 72000), "zoom": 0.045},
+	{"name": "road_circuit", "pos": Vector2(170000, -120000), "zoom": 0.030},
+	{"name": "airport", "pos": Vector2(183000, -43000), "zoom": 0.055},
+	{"name": "port", "pos": Vector2(-174000, 30000), "zoom": 0.060},
+	{"name": "coast_south", "pos": Vector2(22483, 164634), "zoom": 0.11},
+	{"name": "coast_north", "pos": Vector2(95012, -183647), "zoom": 0.11},
+	{"name": "von_fair", "pos": Vector2(35000, 45000), "zoom": 0.06},
+	{"name": "starlite_drivein", "pos": Vector2(100000, -65000), "zoom": 0.08},
+	{"name": "seaview_resort", "pos": Vector2(95000, 118250), "zoom": 0.06},
+	{"name": "prison", "pos": Vector2(18000, -82000), "zoom": 0.08},
+	{"name": "outlets", "pos": Vector2(105000, 78000), "zoom": 0.06},
+	{"name": "farm_belt", "pos": Vector2(-68000, 179000), "zoom": 0.040},
+	{"name": "lake_district", "pos": Vector2(-70000, -150000), "zoom": 0.070},
 ]
 
 var _main: Node = null
@@ -38,9 +43,13 @@ func _ready() -> void:
 	if city3d != null:
 		city3d.set("auto_cycle", false)
 		city3d.set("time_of_day", 12.0)
-	# Wait for the city build (Detroit: 790 roads, junction search is slow).
+	# Wait for the city build (the map is large; give it time instead of
+	# guessing a frame count).
 	var t0 := Time.get_ticks_msec()
-	await get_tree().process_frame
+	var deadline := t0 + 60000
+	while city3d != null and not (city3d.get("_built") as bool) \
+			and Time.get_ticks_msec() < deadline:
+		await get_tree().process_frame
 	await get_tree().process_frame
 	print("tour: build_wait_ms=", Time.get_ticks_msec() - t0)
 	for s in STOPS:
