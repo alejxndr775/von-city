@@ -39,7 +39,7 @@ no full gen ran. Validator V: build signals pending; run gen + audits per §5.
 | POI | Contents |
 |---|---|
 | P12 VON FAIR @ (35000,45000) | grounds slab 24×18k r320; market hall 3600×2200 h200; 2 sheds 2800×1600 h150; big-top octagon (`ell_pts` n=8, ~6k dia) h320; ticket booth 1200² h150; 15 kiosks 500–800² h100–140 (3×5, seeded rng) |
-| P14 prison @ (18000,-82000) | cell block 3000×1400 h320; 2 wings 2000×1200 h220; admin 1500×1000 h180; yard slab 8×6k; wall = ~150 `donotenter` panels @700 pitch (ring 22×16k, south gate gap 1200 + 2 `stopsign`s); 2 guard towers 600² h500 |
+| P14 prison @ (18000,-82000) | cell block 3000×1400 h320; 2 wings 2000×1200 h220; admin 1500×1000 h180; yard slab 8×6k; gate = 1 `stopsign` + 1 `keepright` flanking the prison spur at mid-spur (`gate_p == PRISON_C`, stepped out along the entry-leg normal until `road_clear >= 260`); 2 guard towers 600² h500 |
 | P13 STARLITE @ (100000,-65000) | screen 2400×600 h420; hut 800×600 h120; field slab 20×14k r60; 2 concessions 1200×900 h130; 4×9 speaker-post rows (short `st-1`×4 `avenuelamp` stacks — **static**, see §3) |
 | P15 OUTLETS @ (105000,78000) | 3 bars 4000/3600/3000×1800 h170/190/210, 150 px alley gaps, palettes mid/down/ind; lot slab 16×9k |
 | P16 market @ (-6000,14000) | hall 5200×3200 h240; apron 6000×2000 r320; 8 stalls 600² h100 (2×4) |
@@ -62,8 +62,9 @@ Large slabs (24×18k etc.) are safe: the generator stores `points`, and
    against built junctions. Door coords are in `_meta.pois`.
 3. **Bus stops may self-skip** (`rejected_road`) until access leaves exist —
    re-run gen after Agent 1 and confirm 4 `bus_stations`.
-4. **Prison wall is `donotenter` panels** (thematic, collidable via panel
-   footprints) —cidos visual sign-off on the tour.
+4. **Prison has no `donotenter` wall** (gate failure A: the panel ring drew a
+   DNE rectangle and fouled road 208 asphalt). The gate is 1 `stopsign` + 1
+   `keepright` at mid-spur only — cidos visual sign-off on the tour.
 5. **Lighthouse beacon** is a city_3d/visual call (sl-3 lens reuse); not in P scope.
 
 ## §5 Validation (for V / Agent 4)

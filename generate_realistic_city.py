@@ -1765,16 +1765,31 @@ class CityBuilder:
         # one stopsign + one keepright (build_X row 5). The old ~70-panel
         # donotenter wall ring is gone: it drew a DNE rectangle N of
         # downtown and 4 panels sat in road 208 asphalt (gate failure A).
-        # The spur runs N-S through (px, py), so the signs step out in x;
-        # each nudges outward until road_clear >= 260 (failure-A gate).
+        # The spur meets the gate diagonally (its detach leg runs in from
+        # the SW), so the signs step out along the local normal of the leg
+        # entering the gate; each nudges outward until road_clear >= 260
+        # (failure-A gate).
+        gate = (px, py)
+        leg = (0.0, 1.0)  # fallback: pretend the spur runs N-S
+        for road in self.roads:
+            pts = road["points"]
+            for k in range(1, len(pts)):
+                if dist(pts[k], gate) < 150.0:
+                    d = sub2(pts[k], pts[k - 1])
+                    n = math.hypot(d[0], d[1])
+                    if n > 1e-6:
+                        leg = (d[0] / n, d[1] / n)
+        nrm = (-leg[1], leg[0])
         for pid, slices, radius, foot, side in (
                 ("stopsign", list(legacy.STOP_SLICES), 30.0,
                  [160.0, 60.0], 1.0),
                 ("keepright", list(legacy.KEEPRIGHT_SLICES), 20.0,
                  [190.0, 36.0], -1.0)):
-            q = (px + side * 950.0, py)
-            for lateral in (950.0, 1200.0, 1500.0):
-                cand = (px + side * lateral, py)
+            q = (gate[0] + side * nrm[0] * 950.0,
+                 gate[1] + side * nrm[1] * 950.0)
+            for lateral in (950.0, 1200.0, 1500.0, 2000.0):
+                cand = (gate[0] + side * nrm[0] * lateral,
+                        gate[1] + side * nrm[1] * lateral)
                 if self.road_clear(cand) >= 260.0:
                     q = cand
                     break
