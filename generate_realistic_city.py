@@ -1881,21 +1881,38 @@ class CityBuilder:
             self.add_floor(legacy.rect_pts(px0, py0, 6000.0, 4000.0),
                            color="7e817e", radius=100.0)
         self.poi_bus("B4", 95000.0, 114500.0)
-        # Boardwalk + marina + pier: sand slabs south of the lots.
-        for bx, by in ((83000.0, 131000.0), (95000.0, 130500.0),
-                       (106000.0, 126500.0)):
-            self.add_floor_shore(legacy.rect_pts(bx, by, 12000.0, 1600.0),
+        # Boardwalk: sand slabs south of the lots, stepped down with the
+        # falling shoreline (Agent B §2 waterline: ~134k at x80-95k, ~132k
+        # at x100k, ~129.8k at x105k, ~122.9k at x110k+). Every slab's
+        # water-side (south) edge stays >= 2k inside the waterline
+        # (audit_island is the judge). W keeps its 12k run where the shore
+        # is high; C pulls its east end back to x97k (old SE corner dipped
+        # past the bake); E stops at x105k, clear of the 109k+ plunge
+        # (gate failure C). Marina basin + pier already sit >= 2.5k
+        # inside, so they are unchanged.
+        for bx, by, bw in ((83000.0, 131000.0, 12000.0),
+                           (92000.0, 130000.0, 10000.0),
+                           (101000.0, 126500.0, 8000.0)):
+            self.add_floor_shore(legacy.rect_pts(bx, by, bw, 1600.0),
                                  color="b6ac96", radius=60.0)
         self.add_floor_shore(legacy.rect_pts(88000.0, 128500.0, 8000.0, 5000.0),
                              color="8f8d86", radius=60.0)
         self.add_floor_shore(legacy.rect_pts(88000.0, 129500.0, 1200.0, 4000.0),
                              color="8f8d86", radius=60.0)
-        # Palm row + beachfront lights (plant_landscapes skips POI boxes).
+        # Palm row south of the boardwalk (plant_landscapes skips POI boxes).
+        # No hand-placed lamps here: furnish_roads() owns every sidewalked
+        # road, and the coast_resort sidewalk<=>streetlight rule (3.3k pitch,
+        # pole 90px inside the curb, arm yawed over the asphalt, alternating
+        # sides) already lights the beachfront. A manual centerline row here
+        # sat exactly on road 214's carriageway (v4 gate defect D: yaw
+        # alternated fine but the lateral curb offset was never applied) and
+        # duplicated the correct offset row, so it was deleted.
         for k in range(12):
-            self.add_palm((84000.0 + k * 1900.0, 132200.0), check=True)
-        for k in range(6):
-            self.add_streetlight((86000.0 + k * 3600.0, 124500.0),
-                                 yaw=90.0 if k % 2 else 270.0)
+            p = (84000.0 + k * 1900.0, 132200.0)
+            if any(legacy.point_in_poly(p[0], p[1], f["points"])
+                   for f in self.floors):
+                continue
+            self.add_palm(p, check=True)
         self.poi_record("P18", "seaview", rx, ry, 36000.0, 14500.0,
                         (95000.0, 122000.0))
 
