@@ -87,3 +87,35 @@ Regenerate `--seed 27`, expect: island 0/0/0, props-on-roads 0, MUTCD
 `large_city.json`, bump nothing (versions already 15), refresh preview +
 tour/bench spots if landmarks moved, update AGENTS.md `large_city.json`
 row + verification §3/§7.
+
+## 5. Re-gate (round 2, fixes A–D landed as 2ab76c2 / 6bb136b / 3781223 / 3499915)
+
+Verdict: **PASS** — all green, candidate accepted. `large_city.json`
+still NOT swapped (awaiting ship instruction).
+
+Regen (`swarm/gen_v4_seed27_r2.log`): 218 roads (B's fix nets +3:
+`clipped_roads: 3`), 1061 buildings, 578 floors, 3823 props
+(`rejected_shore: 0`), 275 stop/yield panels, same 12 landmarks.
+
+| Check | Result |
+|---|---|
+| island audit | **PASS**: 0 center outside; 0 clearance < half-width; 0 bldg/floor outside; 0 props outside |
+| overlaps | **PASS**: 0 |
+| props on roads | **PASS**: 0 (DNE wall gone — `donotenter` total 0; no lamps at y=124500) |
+| props in buildings | **PASS**: 0 |
+| MUTCD check-only | **PASS**: 0 FAIL / 14 WARN (12×M3 rural, M5 9/281, M7 speed25×2/speed35×1; E1–E4 engine-only) — same classes as shipped baseline |
+| road graph | **PASS**: 1 comp (873 nodes/1167 edges, 218 roads), 24/24 routes, worst 8 ms; plaza/block/coast/water ok |
+| profile_load | recorded: TOTAL **14.822 s** (frame 239 ms; ribbons 9.0 s; parked 2348; flush 9.5 s; foliage 2.7 s; props 2.9 s; traffic_rebuild 174 ms) |
+| traffic (candidate) | **PASS**: 200 samples, oneway_bad=0 wrong_side=0 derails=0 head_on_close=0 (PEDS routes=137, route_links=157) |
+| preview eyeball | **PASS**: coherent; DNE rectangle gone (prison compound reads as grey slabs, no red ring); no asphalt in water, no towers on roads |
+
+Fix verification: A — prison ring bbox holds 0 DNE (2 gate signs per 2ab76c2);
+B — island 0/0/0; C — slabs landward; D — centerline lamp row absent.
+M3 WARN roads renumbered (174–184 + 211) by the +3 road shift; same rural class.
+
+Ship path (per 04 §6, needs ship go-ahead): swap `large_city.json`,
+refresh preview, update `tour.gd` / `road_tour.gd` / `fps_bench.gd` /
+`lowend_bench.gd` / `_perf_probe.gd` spots if landmarks moved, update
+AGENTS.md `large_city.json` row (218/1061/578/3823, v15) + verification
+§3/§7 numbers, run `road_path_probe` post-swap, then in-game tour +
+`fps_bench` noon/night + `lowend_bench`.
