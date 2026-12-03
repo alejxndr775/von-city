@@ -735,43 +735,6 @@ class CityBuilder:
                     best = (d, q)
         return best
 
-    def add_subdivision(self, center, angle, variant):
-        spine_local = [(-31000, 0), (-16000, -4500), (0, 2500),
-                       (16000, -3000), (31000, 4500)]
-        spine = world_poly(center, spine_local, angle)
-        self.add_road(spine, COLLECTOR_W, 2, "double_yellow", "none",
-                      "both", 390.0, role="estate", sharp=False)
-        for k, t in enumerate((0.17, 0.36, 0.59, 0.80)):
-            sample = legacy.sample_polyline(spine, t)
-            p, tangent = sample
-            side = 1.0 if (k + variant) % 2 == 0 else -1.0
-            n = mul2(normal(tangent), side)
-            length = self.rng.uniform(10500.0, 14500.0)
-            end = add2(p, mul2(n, length))
-            branch = [p, add2(p, mul2(n, length * 0.48)),
-                      add2(end, mul2(tangent, self.rng.uniform(-1800.0, 1800.0))), end]
-            self.add_road(branch, LOCAL_W, 2, "double_yellow", "none",
-                          "both", 390.0, role="estate", sharp=False)
-            radius = self.rng.uniform(2600.0, 3400.0)
-            bulb = [add2(end, (math.cos(a) * radius, math.sin(a) * radius))
-                    for a in [math.tau * j / 14 for j in range(15)]]
-            self.add_road(bulb, LOCAL_W, 2, "double_yellow", "none",
-                          "both", 390.0, role="estate", sharp=False)
-        # An estate is part of the city, not an isolated street drawing.
-        # Attach its nearest spine end to an actual projected centerline.
-        candidates = []
-        for endpoint in (spine[0], spine[-1]):
-            candidates.append((endpoint, self.nearest_street_point(
-                endpoint, {"downtown", "midtown", "residential", "arterial"})))
-        endpoint, (_, target) = min(candidates, key=lambda item: item[1][0])
-        if target is not None:
-            tangent = unit(sub2(target, endpoint))
-            bend = add2(mul2(add2(endpoint, target), 0.5),
-                        mul2(normal(tangent), 1800.0 if variant == 0 else -1800.0))
-            self.add_road([endpoint, bend, target], COLLECTOR_W, 2,
-                          "double_yellow", "none", "both", 390.0,
-                          role="estate", sharp=False)
-
     def build_industrial(self):
         center = PORT_C
         angle = math.radians(-7.0)
@@ -982,6 +945,195 @@ class CityBuilder:
         self.add_road(terminal_loop, COLLECTOR_W, 2, "double_yellow",
                       "none", "both", 390.0, role="airport_access",
                       sharp=False)
+
+    # -------------------------------------------------- v4 access (Builder R)
+    def seaward_gateway(self, target):
+        """Gateway whose outer sits closest to a seaward target point."""
+        return min(self.gateway, key=lambda g: dist(g["outer"], target))
+
+    def chord_outside_ring(self, a, b, margin=4000.0, step=4000.0):
+        """Densified a->b chord with every sample pushed outside the beltway.
+
+        Both endpoints are expected outside the ring, but the straight chord
+        can still clip a ring corner, which would stamp an illegal at-grade
+        highway crossing. Intruding samples are pushed radially outward from
+        CENTER until they clear the ring by margin (just past the combined
+        asphalt shoulders, so the push stays on land near the shore). A push
+        that would leave the island is reverted: audit_island outranks a
+        theoretical highway proximity.
+        """
+        total = dist(a, b)
+        count = max(1, int(math.ceil(total / step)))
+        pts = []
+        for k in range(count + 1):
+            t = k / count
+            p = (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)
+            for _ in range(3):
+                d = legacy.dist_point_polyline(p[0], p[1], self.beltway)
+                if d >= margin:
+                    break
+                q = add2(p, mul2(unit(sub2(p, CENTER)),
+                                 margin - d + 1000.0))
+                if not self.on_island(q):
+                    break
+                p = q
+            pts.append(p)
+        return pts
+
+    def inner_leg_points(self, start, end):
+        """Bent start->end leg that stays clear of reserves and the beltway."""
+        direction = unit(sub2(end, start))
+        n = normal(direction)
+        for bend_amount in (0.0, 6500.0, -6500.0, 11500.0, -11500.0,
+                            16500.0, -16500.0, 21500.0):
+            bend = mul2(n, bend_amount)
+            pts = [start]
+            for t in (0.35, 0.7):
+                pts.append(add2(add2(start, mul2(sub2(end, start), t)), bend))
+            pts.append(end)
+            blocked = False
+            for a, b in zip(pts, pts[1:]):
+                samples = max(1, int(math.ceil(dist(a, b) / 900.0)))
+                for k in range(samples + 1):
+                    t = k / samples
+                    p = (a[0] + (b[0] - a[0]) * t,
+                         a[1] + (b[1] - a[1]) * t)
+                    if self.reserved(p, 800.0):
+                        blocked = True
+                        break
+                    if legacy.dist_point_polyline(p[0], p[1], self.beltway) \
+                            < 3000.0:
+                        blocked = True
+                        break
+                if blocked:
+                    break
+            if not blocked:
+                return pts
+        return [start, end]
+
+    def build_v4_access_roads(self):
+        """Access leaves for the v4 replacements + Seaview (Builder R).
+
+        E1/E2 estate spines are gone: the drive-in reuses the E1 corridor as
+        an entry collector, the outlets reuse the E2 site as a retail loop.
+        The D4 North grid is gone except one gated prison spur. The old
+        university box holds the fairground (N+E collectors). Market and
+        precinct are infill on existing streets plus one lot stub. Seaview is
+        an A4 arterial via the nearest seaward gateway outer, a resort
+        collector loop and a beachfront street. Every road below attaches to
+        the main component (shared endpoints / real junctions); no new road
+        is a through-road.
+        Width law: HIGHWAY 2880 / ARTERIAL 2400 / COLLECTOR 1440 / LOCAL
+        960 / RAMP 640. Arterials never take parking bays.
+        """
+        # ---- fairground N + E collectors around the old university box.
+        self.add_road([(8000.0, 31000.0), (62000.0, 31000.0)],
+                      COLLECTOR_W, 2, "double_yellow", "none",
+                      "both", 390.0, role="midtown", sharp=True, parking=0.0)
+        self.add_road([(55000.0, 25000.0), (55000.0, 63000.0)],
+                      COLLECTOR_W, 2, "double_yellow", "none",
+                      "both", 390.0, role="midtown", sharp=True,
+                      parking=PARKING_LANE_W)
+        # ---- drive-in entry collector: E1 corridor reuse, ends at field gate.
+        gate = (DRIVEIN_C[0] - DRIVEIN_HX - 1500.0, DRIVEIN_C[1])
+        distance, start = self.nearest_street_point(
+            gate, {"downtown", "midtown", "residential", "arterial"})
+        if start is not None:
+            start = tuple(start)
+            self.add_road([start, mul2(add2(start, gate), 0.5), gate],
+                          COLLECTOR_W, 2, "double_yellow", "none",
+                          "both", 390.0, role="midtown", sharp=False,
+                          parking=PARKING_LANE_W)
+        # ---- outlet retail loop + lot entries + connector (E2 site reuse).
+        # Built as four open sides (shared corner endpoints link them): a
+        # closed duplicate-point ring would trip add_road's degenerate-run
+        # skip and build nothing. The connector anchor is resolved BEFORE
+        # the loop exists, so it attaches to the pre-existing graph.
+        cx, cy = OUTLETS_C
+        _, anchor = self.nearest_street_point(
+            (cx - 12000.0, cy), {"downtown", "midtown", "residential",
+                                "arterial", "rural", "farm_road"})
+        x0, x1, y0, y1 = cx - 12000.0, cx + 12000.0, cy - 8000.0, cy + 8000.0
+        for side in ([(x0, y0), (x1, y0)], [(x1, y0), (x1, y1)],
+                     [(x1, y1), (x0, y1)], [(x0, y1), (x0, y0)]):
+            self.add_road(side, COLLECTOR_W, 2, "double_yellow", "none",
+                          "both", 390.0, role="midtown", sharp=True,
+                          parking=PARKING_LANE_W)
+        self.add_road([(cx - 4000.0, cy - 8000.0), (cx - 4000.0, cy - 4500.0)],
+                      LOCAL_W, 2, "double_yellow", "none",
+                      "both", 390.0, role="midtown", sharp=True, parking=0.0)
+        self.add_road([(cx + 4000.0, cy + 8000.0), (cx + 4000.0, cy + 4500.0)],
+                      LOCAL_W, 2, "double_yellow", "none",
+                      "both", 390.0, role="midtown", sharp=True, parking=0.0)
+        if anchor is not None:
+            anchor = tuple(anchor)
+            corner = (cx - 12000.0, cy)
+            self.add_road([anchor, add2(mul2(add2(anchor, corner), 0.5),
+                                        (0.0, 1500.0)), corner],
+                          COLLECTOR_W, 2, "double_yellow", "none",
+                          "both", 390.0, role="midtown", sharp=False,
+                          parking=PARKING_LANE_W)
+        # ---- prison spur: single gated LOCAL off the main graph, gate mid-spur
+        # (gate prop placed mid-spur by Builder P; rural role keeps it sidewalk-
+        # free, unlit and in the MUTCD-restored category).
+        gate_p = (PRISON_C[0], PRISON_C[1])
+        skirt = (PRISON_C[0], PRISON_C[1] + PRISON_HY + 3000.0)
+        _, start = self.nearest_street_point(
+            skirt, {"downtown", "midtown", "residential", "arterial",
+                    "rural", "farm_road", "stadium_access", "airport_access"})
+        if start is not None:
+            start = tuple(start)
+            end = (PRISON_C[0], PRISON_C[1] - PRISON_HY - 1500.0)
+            self.add_road([start, mul2(add2(start, gate_p), 0.5), gate_p,
+                           mul2(add2(gate_p, end), 0.5), end],
+                          LOCAL_W, 2, "double_yellow", "none",
+                          "none", 390.0, role="rural", sharp=False, parking=0.0)
+        # ---- precinct lot street: short leaf stub, never a through-route.
+        # Market hall takes no new road (existing high-street frontage).
+        lot_c = (PRECINCT_C[0], PRECINCT_C[1])
+        distance, start = self.nearest_street_point(
+            lot_c, {"downtown", "midtown", "residential", "arterial"})
+        if start is not None and distance > 1200.0:
+            start = tuple(start)
+            direction = unit(sub2(lot_c, start))
+            end = add2(start, mul2(direction, min(6000.0,
+                                                  dist(start, lot_c) * 0.9)))
+            self.add_road([start, mul2(add2(start, end), 0.5), end],
+                          LOCAL_W, 2, "double_yellow", "none",
+                          "both", 390.0, role="midtown", sharp=True,
+                          parking=PARKING_LANE_W)
+        self.build_seaview_roads()
+
+    def build_seaview_roads(self):
+        """A4 arterial + resort loop + beachfront (Agent B coast plan)."""
+        resort_gw = (95000.0, 111000.0)
+        gw = self.seaward_gateway(resort_gw)
+        # Inner leg: stadium ring south point to the gateway inner.
+        ring_s = world_point(STADIUM_C, (0.0, 15500.0), math.radians(8.0))
+        inner = self.inner_leg_points(ring_s, tuple(gw["inner"]))
+        self.add_road(inner, ARTERIAL_W, 4, "double_yellow", "median",
+                      "both", 390.0, role="arterial", sharp=False, parking=0.0)
+        # Outer leg: gateway outer to the resort gateway, pushed outside the
+        # beltway (never an at-grade highway crossing).
+        outer = self.chord_outside_ring(tuple(gw["outer"]), resort_gw)
+        self.add_road(outer, ARTERIAL_W, 4, "double_yellow", "median",
+                      "both", 390.0, role="arterial", sharp=False, parking=0.0)
+        # Resort loop: two collector legs from the gateway to the beachfront
+        # (T-junction pair); the loop never extends into a beach through-road.
+        for x in (91500.0, 98500.0):
+            self.add_road([resort_gw, (x, 116500.0),
+                           (x, 122000.0), (x, 124500.0)],
+                          COLLECTOR_W, 2, "double_yellow", "none",
+                          "both", 390.0, role="coast_resort", sharp=False,
+                          parking=PARKING_LANE_W)
+        # Beachfront street: bounded stub with parking both curbs.
+        # Discontinuous coast (ruling 7); the no-centerline-south-of-shore
+        # rule is automatic in add_road (half-width + 60 + 1400 trim).
+        self.add_road([(84000.0, 124500.0), (95000.0, 124500.0),
+                       (106000.0, 124300.0)],
+                      LOCAL_W, 2, "double_yellow", "none",
+                      "both", 390.0, role="coast_resort", sharp=False,
+                      parking=PARKING_LANE_W)
 
     def road_link(self, ai, bi):
         """True when two roads cross or one endpoint lands on the other."""
@@ -2022,6 +2174,7 @@ class CityBuilder:
         self.build_rural_roads()
         self.build_settlements()
         self.build_landmark_access_roads()
+        self.build_v4_access_roads()
         self.prune_orphan_streets()
         self.index_roads()
         print("roads:", len(self.roads), "grid blocks:", len(self.grid_cells))
