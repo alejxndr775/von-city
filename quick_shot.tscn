@@ -1,0 +1,6 @@
+[gd_scene format=3 uid="uid://1ahxhxs7486p"]
+
+[ext_resource type="Script" path="res://quick_shot.gd" id="1"]
+
+[node name="QuickShot" type="Node"]
+script = ExtResource("1")

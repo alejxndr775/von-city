@@ -34,7 +34,7 @@ import generate_large_city as legacy
 import scale_map as _scale_map
 
 
-MAP_VERSION = 15
+MAP_VERSION = 16
 CENTER = (-10000.0, 5000.0)
 ROAD_SHOULDER = legacy.ROAD_SHOULDER
 LOCAL_W = 960.0
@@ -42,6 +42,26 @@ COLLECTOR_W = 1440.0
 ARTERIAL_W = 2400.0
 HIGHWAY_W = 2880.0
 RAMP_W = 640.0
+# The seaview resort gateway anchor must clear the beltway ring (highway
+# half + arterial half + junction room) so the outer arterial can end there
+# without meeting the highway at grade.
+RESORT_ANCHOR_CLEAR = 5000.0
+# Endpoint-attach pass: no URBAN road should end in the middle of grass.
+# A tip CLOSE to another centreline (<= ATTACH_SNAP_DIST) is snapped onto
+# it; a FAR tip is extended straight to the nearest legal road when the run
+# is short (<= ATTACH_EXTEND_MAX) and keeps every land guard, otherwise the
+# road is trimmed back to its last real connection (deleted when nothing is
+# left). Touching another asphalt edge already (shared loop corners have
+# distance 0) is never moved.
+ATTACH_SNAP_DIST = 2500.0
+ATTACH_TOUCH_PAD = 30.0
+ATTACH_EXTEND_MAX = 12000.0
+# Extensions must continue roughly forward (dot > 0.3, ~72 deg), never fold
+# back over the road's own asphalt.
+ATTACH_EXTEND_DOT = 0.3
+ATTACH_SUBJECT_ROLES = frozenset({
+    "downtown", "midtown", "residential", "estate", "industrial",
+    "arterial", "stadium_access", "coast_resort"})
 # Urban streets may get a parallel-parking bay on each curb. add_road() stores
 # the widened asphalt (base travel width + 2 * PARKING_LANE_W) and the
 # `parking` band width, so the shader keeps the travel lanes at their authored
@@ -216,9 +236,9 @@ class SpatialSegments:
         self.grid = {}
         self.segments = []
 
-    def add(self, a, b, half):
+    def add(self, a, b, half, owner=-1):
         idx = len(self.segments)
-        self.segments.append((a, b, half))
+        self.segments.append((owner, a, b, half))
         x0, y0, x1, y1 = bounds([a, b])
         pad = half + 100.0
         for gx in range(int(math.floor((x0 - pad) / self.cell)),
@@ -226,6 +246,47 @@ class SpatialSegments:
             for gy in range(int(math.floor((y0 - pad) / self.cell)),
                             int(math.floor((y1 + pad) / self.cell)) + 1):
                 self.grid.setdefault((gx, gy), []).append(idx)
+
+    def nearest_center(self, p, exclude=-1, skip=frozenset(),
+                         max_reach=25000.0):
+        """Nearest other-road CENTERLINE to p: (dist, owner, point).
+
+        Index-based (grid cells around p, exact projection per candidate),
+        never an O(n^2) walk over all segment pairs. `exclude` is one road
+        index to ignore (usually the caller's own road); `skip` is a set of
+        further road indices to ignore (role-filtered by the caller).
+        Iteration order is fixed (cells, then insertion order), ties keep the
+        first candidate, so the result is deterministic for a fixed road set.
+        Returns (inf, -1, None) when nothing is within max_reach.
+        """
+        gx = int(math.floor(p[0] / self.cell))
+        gy = int(math.floor(p[1] / self.cell))
+        radius = int(math.ceil(max_reach / self.cell)) + 1
+        best_d = float("inf")
+        best_o = -1
+        best_q = None
+        seen = set()
+        for dx in range(-radius, radius + 1):
+            for dy in range(-radius, radius + 1):
+                for idx in self.grid.get((gx + dx, gy + dy), ()):
+                    if idx in seen:
+                        continue
+                    seen.add(idx)
+                    o, a, b, _half = self.segments[idx]
+                    if o == exclude or o in skip:
+                        continue
+                    vx, vy = b[0] - a[0], b[1] - a[1]
+                    l2 = vx * vx + vy * vy
+                    if l2 < 1e-9:
+                        q = a
+                    else:
+                        t = max(0.0, min(1.0, ((p[0] - a[0]) * vx +
+                                               (p[1] - a[1]) * vy) / l2))
+                        q = (a[0] + vx * t, a[1] + vy * t)
+                    d = dist(p, q)
+                    if d < best_d:
+                        best_d, best_o, best_q = d, o, q
+        return best_d, best_o, best_q
 
     def clearance(self, p, reach=15000.0):
         """Distance from the nearest asphalt edge; negative means on a road."""
@@ -236,7 +297,7 @@ class SpatialSegments:
         for dx in range(-radius, radius + 1):
             for dy in range(-radius, radius + 1):
                 for idx in self.grid.get((gx + dx, gy + dy), ()):
-                    a, b, half = self.segments[idx]
+                    _o, a, b, half = self.segments[idx]
                     vx, vy = b[0] - a[0], b[1] - a[1]
                     l2 = vx * vx + vy * vy
                     t = 0.0 if l2 < 1e-9 else max(0.0, min(1.0,
@@ -271,6 +332,11 @@ class CityBuilder:
         self.settlements = []
         self.field_regions = []
         self._shore_edges = None
+        # (id(road_dict), end) tips the endpoint-attach pass must leave
+        # alone: deliberate dead-ends (field gate, lot/driveway stubs, the
+        # bounded beachfront). ids stay valid through prune_orphan_streets
+        # because prune keeps the same road dict objects.
+        self.no_attach_ids = set()
         self.stats = {"rejected_road": 0, "rejected_overlap": 0,
                       "rejected_island": 0, "rejected_reserve": 0,
                       "clipped_roads": 0, "rejected_floors": 0,
@@ -552,11 +618,11 @@ class CityBuilder:
 
     def index_roads(self):
         self.road_index.clear()
-        for road in self.roads:
+        for idx, road in enumerate(self.roads):
             pts = road["points"]
             half = road["width"] * 0.5 + ROAD_SHOULDER
             for a, b in zip(pts, pts[1:]):
-                self.road_index.add(tuple(a), tuple(b), half)
+                self.road_index.add(tuple(a), tuple(b), half, owner=idx)
 
     def road_clear(self, p):
         return self.road_index.clearance(p)
@@ -849,10 +915,10 @@ class CityBuilder:
             if target is not None and distance > 1.0:
                 self.roads[idx]["points"][-1] = [target[0], target[1]]
 
-    def nearest_street_point(self, p, allowed_roles):
+    def nearest_street_point(self, p, allowed_roles, exclude=frozenset()):
         best = (float("inf"), None)
         for i, road in enumerate(self.roads):
-            if self.roles[i] not in allowed_roles:
+            if i in exclude or self.roles[i] not in allowed_roles:
                 continue
             for a, b in zip(road["points"], road["points"][1:]):
                 vx, vy = b[0] - a[0], b[1] - a[1]
@@ -941,23 +1007,36 @@ class CityBuilder:
                           center="dashed_white", divider="none", sidewalk="none",
                           sidewalk_w=390.0, role="racetrack", sharp=False,
                           oneway=True)
-        # Pit lane merges tangentially from the long right-hand straight and
-        # rejoins it at the following control point, instead of floating as an
-        # isolated decorative curve inside the infield.
+        # Pit lane peels off the long right-hand straight along the racing
+        # line and rejoins it the same way, instead of floating as an
+        # isolated decorative curve inside the infield. Both bezier handles
+        # at the track joints run ALONG the track's rendered tangent there
+        # (the across-vertex chord the centripetal Catmull-Rom sampler in
+        # city.gd fits through the same control points: departure leaves
+        # down the straight, arrival comes back along it); the 3000 px
+        # infield offset between the endpoints supplies the inward bow, so
+        # the pit runs parallel inside the oval, clear of the racing line.
         track_a = world_point((cx, cy), (15000, -8000), angle)
         track_b = world_point((cx, cy), (17000, 2000), angle)
-        tangent = unit(sub2(track_b, track_a))
+        track_prev = world_point((cx, cy), (4000, -14500), angle)
+        track_next = world_point((cx, cy), (9000, 10500), angle)
+        tan_a = unit(sub2(track_b, track_prev))
+        tan_b = unit(sub2(track_next, track_a))
         mid_track = mul2(add2(track_a, track_b), 0.5)
         offset_dir = unit(sub2((cx, cy), mid_track))
         pit_a = add2(track_a, mul2(offset_dir, 3000.0))
         pit_b = add2(track_b, mul2(offset_dir, 3000.0))
+        # Handle length 1500 keeps the inward S-bow gentle: longer handles
+        # would overshoot into a visible swerve, shorter ones would kink the
+        # departure. Join angles are exact regardless (bezier endpoint
+        # tangents equal the handle directions).
         entry = legacy.bezier_points(track_a,
-                                     add2(track_a, mul2(offset_dir, 900.0)),
-                                     add2(pit_a, mul2(tangent, -2500.0)),
+                                     add2(track_a, mul2(tan_a, 1500.0)),
+                                     add2(pit_a, mul2(tan_a, -1500.0)),
                                      pit_a, 10)
         exit_curve = legacy.bezier_points(pit_b,
-                                          add2(pit_b, mul2(tangent, 2500.0)),
-                                          add2(track_b, mul2(offset_dir, 900.0)),
+                                          add2(pit_b, mul2(tan_b, 1500.0)),
+                                          add2(track_b, mul2(tan_b, -1500.0)),
                                           track_b, 10)
         pit = entry + [mul2(add2(pit_a, pit_b), 0.5)] + exit_curve
         self.add_road(pit, 620.0, 1, "none", "none", "none", 390.0,
@@ -1053,14 +1132,20 @@ class CityBuilder:
                             (math.cos(math.tau * k / 24) * 18500.0,
                              math.sin(math.tau * k / 24) * 15500.0),
                             math.radians(8.0)) for k in range(25)]
-        self.add_arc_path(ring, arc_segments=4, width=COLLECTOR_W, lanes=2,
-                          center="double_yellow", divider="none",
-                          sidewalk="both", sidewalk_w=390.0,
-                          role="stadium_access", sharp=False)
+        ring_ids = set(x for x in self.add_arc_path(
+            ring, arc_segments=4, width=COLLECTOR_W, lanes=2,
+            center="double_yellow", divider="none",
+            sidewalk="both", sidewalk_w=390.0,
+            role="stadium_access", sharp=False) if x >= 0)
         for k in (0, 12):
             start = ring[k]
+            # The ring itself is excluded so a connector starting on it can
+            # never snap back onto its own asphalt; stadium_access is allowed
+            # so a connector can land on the ring (or a sibling connector)
+            # instead of stopping in the grass short of it.
             _, target = self.nearest_street_point(
-                start, {"downtown", "midtown", "residential", "arterial"})
+                start, {"downtown", "midtown", "residential", "arterial",
+                        "stadium_access"}, exclude=ring_ids)
             if target is not None:
                 tangent = unit(sub2(target, start))
                 mid = add2(mul2(add2(start, target), 0.5),
@@ -1084,13 +1169,17 @@ class CityBuilder:
         return min(self.gateway, key=lambda g: dist(g["outer"], target))
 
     def chord_outside_ring(self, a, b, margin=4000.0, step=4000.0):
-        """Densified a->b chord with every sample pushed outside the beltway.
+        """Densified a->b chord with every INTERIOR sample pushed outside the beltway.
 
         Both endpoints are expected outside the ring, but the straight chord
         can still clip a ring corner, which would stamp an illegal at-grade
-        highway crossing. Intruding samples are pushed radially outward from
-        CENTER until they clear the ring by margin (just past the combined
-        asphalt shoulders, so the push stays on land near the shore). A push
+        highway crossing. Intruding INTERIOR samples are pushed radially
+        outward from CENTER until they clear the ring by margin (just past
+        the combined asphalt shoulders, so the push stays on land near the
+        shore). The endpoints are never moved: they are authored attach
+        points (a gateway throat, a resort anchor), and pushing the far end
+        used to reluctantly drag it a few thousand px off its anchor and
+        leave a kinked hook short of where the next road starts. A push
         that would leave the island is reverted: audit_island outranks a
         theoretical highway proximity.
         """
@@ -1100,15 +1189,16 @@ class CityBuilder:
         for k in range(count + 1):
             t = k / count
             p = (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)
-            for _ in range(3):
-                d = legacy.dist_point_polyline(p[0], p[1], self.beltway)
-                if d >= margin:
-                    break
-                q = add2(p, mul2(unit(sub2(p, CENTER)),
-                                 margin - d + 1000.0))
-                if not self.on_island(q):
-                    break
-                p = q
+            if 0 < k < count:
+                for _ in range(12):
+                    d = legacy.dist_point_polyline(p[0], p[1], self.beltway)
+                    if d >= margin:
+                        break
+                    q = add2(p, mul2(unit(sub2(p, CENTER)),
+                                     margin - d + 1000.0))
+                    if not self.on_island(q):
+                        break
+                    p = q
             pts.append(p)
         return pts
 
@@ -1147,6 +1237,55 @@ class CityBuilder:
                 return pts
         return [start, end]
 
+    def _dist_to_beltway(self, p):
+        """Distance from p to the beltway centerline + nearest point on it."""
+        best_d = float("inf")
+        best_q = self.beltway[0]
+        ring = self.beltway
+        for a, b in zip(ring, ring[1:] + ring[:1]):
+            vx, vy = b[0] - a[0], b[1] - a[1]
+            l2 = vx * vx + vy * vy
+            if l2 < 1e-9:
+                q = a
+            else:
+                t = max(0.0, min(1.0, ((p[0] - a[0]) * vx +
+                                       (p[1] - a[1]) * vy) / l2))
+                q = (a[0] + vx * t, a[1] + vy * t)
+            d = dist(p, q)
+            if d < best_d:
+                best_d, best_q = d, q
+        return best_d, best_q
+
+    def _resort_anchor(self, seed):
+        """Seaview gateway anchor pushed clear of the beltway ring.
+
+        The authored resort gateway sits ~600 px from the beltway centerline,
+        inside the highway's own asphalt, so an outer leg ending there would
+        either stop short in a kinked hook or meet the highway at grade.
+        Walk the anchor away from the nearest beltway point until it clears
+        the ring by RESORT_ANCHOR_CLEAR, keeping it on the island and clear
+        of shore/reserves; fall back to the authored point if the walk fails
+        its guards. Deterministic: no RNG, segment order is fixed.
+        """
+        anchor = (float(seed[0]), float(seed[1]))
+        for _ in range(40):
+            d, q = self._dist_to_beltway(anchor)
+            if d >= RESORT_ANCHOR_CLEAR:
+                break
+            away = unit(sub2(anchor, q))
+            if away == (0.0, 0.0):
+                break
+            nxt = add2(anchor, mul2(away, 500.0))
+            if not self.on_island(nxt):
+                break
+            if self.shore_distance(nxt) < ARTERIAL_W * 0.5 + \
+                    ROAD_SHOULDER + 1400.0:
+                break
+            if self.reserved(nxt, 800.0):
+                break
+            anchor = nxt
+        return anchor
+
     def build_v4_access_roads(self):
         """Access leaves for the v4 replacements + Seaview (Builder R).
 
@@ -1171,15 +1310,19 @@ class CityBuilder:
                       "both", 390.0, role="midtown", sharp=True,
                       parking=PARKING_LANE_W)
         # ---- drive-in entry collector: E1 corridor reuse, ends at field gate.
+        # The gate end is a deliberate dead-end (marked, never attached);
+        # the street end is free to snap onto its neighbour.
         gate = (DRIVEIN_C[0] - DRIVEIN_HX - 1500.0, DRIVEIN_C[1])
         distance, start = self.nearest_street_point(
             gate, {"downtown", "midtown", "residential", "arterial"})
         if start is not None:
             start = tuple(start)
+            mark = len(self.roads)
             self.add_road([start, mul2(add2(start, gate), 0.5), gate],
                           COLLECTOR_W, 2, "double_yellow", "none",
                           "both", 390.0, role="midtown", sharp=False,
                           parking=PARKING_LANE_W)
+            self._exempt_recent(mark, ends=(-1,))
         # ---- outlet retail loop + lot entries + connector (E2 site reuse).
         # Built as four open sides (shared corner endpoints link them): a
         # closed duplicate-point ring would trip add_road's degenerate-run
@@ -1195,12 +1338,16 @@ class CityBuilder:
             self.add_road(side, COLLECTOR_W, 2, "double_yellow", "none",
                           "both", 390.0, role="midtown", sharp=True,
                           parking=PARKING_LANE_W)
+        # The two lot entries are deliberate driveway stubs (marked, never
+        # attached); the loop sides and connector join by construction.
+        mark = len(self.roads)
         self.add_road([(cx - 4000.0, cy - 8000.0), (cx - 4000.0, cy - 4500.0)],
                       LOCAL_W, 2, "double_yellow", "none",
                       "both", 390.0, role="midtown", sharp=True, parking=0.0)
         self.add_road([(cx + 4000.0, cy + 8000.0), (cx + 4000.0, cy + 4500.0)],
                       LOCAL_W, 2, "double_yellow", "none",
                       "both", 390.0, role="midtown", sharp=True, parking=0.0)
+        self._exempt_recent(mark)
         if anchor is not None:
             anchor = tuple(anchor)
             corner = (cx - 12000.0, cy)
@@ -1225,6 +1372,7 @@ class CityBuilder:
                           LOCAL_W, 2, "double_yellow", "none",
                           "none", 390.0, role="rural", sharp=False, parking=0.0)
         # ---- precinct lot street: short leaf stub, never a through-route.
+        # Deliberate at both ends (marked); the attach pass leaves it alone.
         # Market hall takes no new road (existing high-street frontage).
         lot_c = (PRECINCT_C[0], PRECINCT_C[1])
         distance, start = self.nearest_street_point(
@@ -1234,15 +1382,20 @@ class CityBuilder:
             direction = unit(sub2(lot_c, start))
             end = add2(start, mul2(direction, min(6000.0,
                                                   dist(start, lot_c) * 0.9)))
+            mark = len(self.roads)
             self.add_road([start, mul2(add2(start, end), 0.5), end],
                           LOCAL_W, 2, "double_yellow", "none",
                           "both", 390.0, role="midtown", sharp=True,
                           parking=PARKING_LANE_W)
+            self._exempt_recent(mark)
         self.build_seaview_roads()
 
     def build_seaview_roads(self):
         """A4 arterial + resort loop + beachfront (Agent B coast plan)."""
-        resort_gw = (95000.0, 111000.0)
+        # The outer leg and both resort legs share one gateway anchor that
+        # is proven clear of the beltway first, so the arterial ends at a
+        # real junction instead of a kinked hook short of the legs.
+        resort_gw = self._resort_anchor((95000.0, 111000.0))
         gw = self.seaward_gateway(resort_gw)
         # Inner leg: stadium ring south point to the gateway inner.
         ring_s = world_point(STADIUM_C, (0.0, 15500.0), math.radians(8.0))
@@ -1268,13 +1421,16 @@ class CityBuilder:
                           parking=PARKING_LANE_W)
         # Beachfront street: bounded stub with parking both curbs.
         # Discontinuous coast (ruling 7); the no-centerline-south-of-shore
-        # rule is automatic in add_road (half-width + 60 + 1400 trim).
+        # rule is automatic in add_road (half-width + 60 + 1400 trim). Both
+        # tips are deliberate bounds (marked), never attached.
         beach = self.shore_safe_path(
             [(84000.0, 124500.0), (95000.0, 124500.0), (106000.0, 124300.0)],
             LOCAL_W * 0.5 + ROAD_SHOULDER + PARKING_LANE_W)
+        mark = len(self.roads)
         self.add_road(beach, LOCAL_W, 2, "double_yellow", "none",
                       "both", 390.0, role="coast_resort", sharp=False,
                       parking=PARKING_LANE_W)
+        self._exempt_recent(mark)
 
     def road_link(self, ai, bi):
         """True when two roads cross or one endpoint lands on the other."""
@@ -1342,6 +1498,291 @@ class CityBuilder:
         self.stats["pruned_orphan_roads"] = len(remove)
         print("street graph: %d roads, %d components, pruned %d orphans" % (
             len(self.roads), len(components), len(remove)))
+
+    # -------------------------------------------------- endpoint attach
+    def _exempt_recent(self, start, ends=(0, -1)):
+        """Mark roads added since `start` as deliberate dead-ends.
+
+        The attach pass leaves those (road, end) tips alone: a field gate, a
+        lot/driveway stub, or the bounded beachfront reads as deliberate,
+        and "fixing" it would pave over the design. add_road() can split one
+        call into several shore pieces, so every road added since `start`
+        is marked, not just the first index returned.
+        """
+        for r in self.roads[start:]:
+            key = id(r)
+            for e in ends:
+                self.no_attach_ids.add((key, e))
+
+    def _attach_nearest(self, i, tip, skip_roles):
+        """Nearest other-road centreline to tip, skipping `skip_roles`."""
+        skip = set()
+        for k, role in enumerate(self.roles):
+            if role in skip_roles:
+                skip.add(k)
+        skip.discard(i)
+        return self.road_index.nearest_center(tip, exclude=i, skip=skip)
+
+    def _attach_path_guards(self, a, b, half_audit):
+        """True when a new tip segment a->b keeps every land guard.
+
+        Mirrors the checks add_road() runs (reserve / island / shore) plus
+        the POI-box and beltway rules its callers pre-check, so an extension
+        or snap can never pave through a landmark ground, a plaza box, the
+        water, or across the highway ring. Sampled every ~700 px like the
+        reserve scan in add_road().
+        """
+        length = dist(a, b)
+        count = max(1, int(math.ceil(length / 700.0)))
+        for k in range(count + 1):
+            t = k / count
+            p = (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)
+            if not self.on_island(p):
+                return False
+            if self.reserved(p, 800.0):
+                return False
+            if self.in_poi_box(p, 800.0):
+                return False
+            if self.shore_distance(p) < half_audit:
+                return False
+            if legacy.dist_point_polyline(p[0], p[1], self.beltway) < 3000.0:
+                return False
+        return True
+
+    def _attach_trim(self, i, end):
+        """Cut a far dangling tip back to its last real connection.
+
+        Connections are exact segment crossings with any other road plus
+        points where the roads rest on each other's asphalt. With no
+        connection at all the road is fully isolated and is queued for
+        deletion; a stub left shorter than 120 px (the degenerate-run floor
+        add_road() uses) is queued too. Returns True when the road changed.
+        """
+        pts = [tuple(p) for p in self.roads[i]["points"]]
+        total = sum(dist(a, b) for a, b in zip(pts, pts[1:]))
+        cum = [0.0]
+        for a, b in zip(pts, pts[1:]):
+            cum.append(cum[-1] + dist(a, b))
+        own_half = self.roads[i]["width"] * 0.5 + ROAD_SHOULDER
+        hits = []
+        for k, road in enumerate(self.roads):
+            if k == i:
+                continue
+            op = [tuple(p) for p in road["points"]]
+            ohalf = road["width"] * 0.5 + ROAD_SHOULDER
+            for si in range(len(pts) - 1):
+                a, b = pts[si], pts[si + 1]
+                for sj in range(len(op) - 1):
+                    x = segment_intersection(a, b, op[sj], op[sj + 1])
+                    if x is not None:
+                        seglen = dist(a, b)
+                        t = 0.0 if seglen < 1e-9 else dist(a, x) / seglen
+                        hits.append(cum[si] + t * seglen)
+            for si, v in enumerate(pts):
+                if legacy.dist_point_polyline(v[0], v[1], op) <= \
+                        ohalf + ATTACH_TOUCH_PAD:
+                    hits.append(cum[si])
+            for v in (op[0], op[-1]):
+                best_d, best_s = float("inf"), 0.0
+                for si in range(len(pts) - 1):
+                    a, b = pts[si], pts[si + 1]
+                    vx, vy = b[0] - a[0], b[1] - a[1]
+                    l2 = vx * vx + vy * vy
+                    if l2 < 1e-9:
+                        q, s = a, cum[si]
+                    else:
+                        t = max(0.0, min(1.0, ((v[0] - a[0]) * vx +
+                                               (v[1] - a[1]) * vy) / l2))
+                        q = (a[0] + vx * t, a[1] + vy * t)
+                        s = cum[si] + t * dist(a, b)
+                    d = dist(v, q)
+                    if d < best_d:
+                        best_d, best_s = d, s
+                if best_d <= own_half + ATTACH_TOUCH_PAD:
+                    hits.append(best_s)
+        if end == -1:
+            cuts = [s for s in hits if s < total - 1.0]
+            if not cuts:
+                self._attach_delete.append(i)
+                self.stats["attached_delete"] += 1
+                print("  attach: delete isolated R%d(%s)" % (i, self.roles[i]))
+                return True
+            s_cut = max(cuts)
+            if s_cut < 120.0:
+                # The only connection is the far tip itself: trimming the
+                # dangling end would erase the whole road.
+                self._attach_delete.append(i)
+                self.stats["attached_delete"] += 1
+                print("  attach: delete stub R%d(%s)" % (i, self.roles[i]))
+                return True
+            self._attach_cut_points(i, s_cut, cum, total, keep_start=True)
+        else:
+            cuts = [s for s in hits if s > 1.0]
+            if not cuts:
+                self._attach_delete.append(i)
+                self.stats["attached_delete"] += 1
+                print("  attach: delete isolated R%d(%s)" % (i, self.roles[i]))
+                return True
+            s_cut = min(cuts)
+            if total - s_cut < 120.0:
+                # The only connection is the far tip itself: trimming the
+                # dangling end would erase the whole road.
+                self._attach_delete.append(i)
+                self.stats["attached_delete"] += 1
+                print("  attach: delete stub R%d(%s)" % (i, self.roles[i]))
+                return True
+            self._attach_cut_points(i, s_cut, cum, total, keep_start=False)
+        self.index_roads()
+        self.stats["attached_trim"] += 1
+        print("  attach: trim R%d(%s) end=%d" % (i, self.roles[i], end))
+        return True
+
+    def _attach_cut_points(self, i, s_cut, cum, total, keep_start):
+        """Rewrite road i's points/sharp, cutting at arclength s_cut.
+
+        A cut landing on an existing vertex truncates exactly there (no
+        duplicate point is ever inserted: zero-length segments would trip
+        the renderer's curve sampler downstream).
+        """
+        pts = [tuple(p) for p in self.roads[i]["points"]]
+        sharp = list(self.roads[i]["sharp"])
+        if keep_start:
+            # Keep [0 .. s_cut]: vertices fully before the cut, then the cut.
+            new_pts, new_sharp = [], []
+            for si, v in enumerate(pts):
+                if cum[si] <= s_cut + 1e-6:
+                    new_pts.append([v[0], v[1]])
+                    new_sharp.append(sharp[si] if si < len(sharp) else False)
+            a, b = pts[len(new_pts) - 1], pts[len(new_pts)]
+            seglen = dist(a, b)
+            t = 0.0 if seglen < 1e-9 else (s_cut - cum[len(new_pts) - 1]) / seglen
+            cut = (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)
+            if dist(cut, (new_pts[-1][0], new_pts[-1][1])) > 1e-6:
+                new_pts.append([cut[0], cut[1]])
+                nxt = sharp[len(new_pts) - 1] \
+                    if len(new_pts) - 1 < len(sharp) else new_sharp[-1]
+                new_sharp.append(nxt)
+        else:
+            # Keep [s_cut .. end]: the cut, then vertices fully after it.
+            tail_pts, tail_sharp = [], []
+            for si, v in enumerate(pts):
+                if cum[si] >= s_cut - 1e-6:
+                    tail_pts.append([v[0], v[1]])
+                    tail_sharp.append(sharp[si] if si < len(sharp) else False)
+            a, b = pts[len(pts) - len(tail_pts) - 1], pts[len(pts) - len(tail_pts)]
+            seglen = dist(a, b)
+            t = 0.0 if seglen < 1e-9 else \
+                (s_cut - cum[len(pts) - len(tail_pts) - 1]) / seglen
+            cut = (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)
+            if dist(cut, (tail_pts[0][0], tail_pts[0][1])) > 1e-6:
+                new_pts = [[cut[0], cut[1]]] + tail_pts
+                prev = sharp[len(pts) - len(tail_pts) - 1] \
+                    if len(pts) - len(tail_pts) - 1 < len(sharp) \
+                    else tail_sharp[0]
+                new_sharp = [prev] + tail_sharp
+            else:
+                new_pts, new_sharp = tail_pts, tail_sharp
+        self.roads[i]["points"] = new_pts
+        self.roads[i]["sharp"] = new_sharp
+
+    def _attach_tip(self, i, end):
+        """Attach one endpoint: snap, extend, or trim back. Returns changed."""
+        road = self.roads[i]
+        pts = road["points"]
+        tip = (float(pts[end][0]), float(pts[end][1]))
+        half_audit = road["width"] * 0.5 + ROAD_SHOULDER
+        # Already a legal connection (shared loop corners read as distance
+        # 0): never move it, or closed loops would break open.
+        d_all, j_all, _q = self._attach_nearest(
+            i, tip, ("highway", "racetrack"))
+        if j_all >= 0:
+            ohalf = self.roads[j_all]["width"] * 0.5 + ROAD_SHOULDER
+            if d_all <= ohalf + ATTACH_TOUCH_PAD:
+                return False
+        # CLOSE but not touching: snap exactly onto the other centreline so
+        # the two roads really meet. Ramps are fair game (gateway throats);
+        # a highway or the closed racetrack course is never a snap target.
+        d, j, q = self._attach_nearest(i, tip, ("highway", "racetrack"))
+        if j >= 0 and d <= ATTACH_SNAP_DIST:
+            if self._attach_path_guards(tip, q, half_audit):
+                pts[end][0], pts[end][1] = q[0], q[1]
+                self.index_roads()
+                self.stats["attached_snap"] += 1
+                print("  attach: snap R%d(%s) end=%d to R%d (%.0f px)" %
+                      (i, self.roles[i], end, j, d))
+                return True
+            return False
+        # FAR: extend straight to the nearest legal road when the run is
+        # short and keeps every land guard, else fall back to trimming.
+        # Long spurs onto slip roads, highways or the course are never
+        # built: those join at interchanges, not mid-span T-junctions.
+        d2, j2, q2 = self._attach_nearest(
+            i, tip, ("highway", "racetrack", "ramp"))
+        if j2 >= 0 and d2 <= ATTACH_EXTEND_MAX:
+            if end == 0:
+                out = unit(sub2(tip, (pts[1][0], pts[1][1])))
+            else:
+                out = unit(sub2(tip, (pts[-2][0], pts[-2][1])))
+            want = unit(sub2(q2, tip))
+            if out[0] * want[0] + out[1] * want[1] > ATTACH_EXTEND_DOT and \
+                    self._attach_path_guards(tip, q2, half_audit):
+                if end == 0:
+                    pts.insert(0, [q2[0], q2[1]])
+                    road["sharp"].insert(0, road["sharp"][0])
+                else:
+                    pts.append([q2[0], q2[1]])
+                    road["sharp"].append(road["sharp"][-1])
+                self.index_roads()
+                self.stats["attached_extend"] += 1
+                print("  attach: extend R%d(%s) end=%d to R%d (%.0f px)" %
+                      (i, self.roles[i], end, j2, d2))
+                return True
+        return self._attach_trim(i, end)
+
+    def _attach_sweep(self):
+        """One fixed-order pass over every subject endpoint. Returns changed."""
+        changed = False
+        for i in range(len(self.roads)):
+            if self.roles[i] not in ATTACH_SUBJECT_ROLES:
+                continue
+            key = id(self.roads[i])
+            for end in (0, -1):
+                if (key, end) in self.no_attach_ids:
+                    continue
+                if self._attach_tip(i, end):
+                    changed = True
+        return changed
+
+    def attach_dangling_tips(self):
+        """Snap/extend/trim every urban endpoint dangling in the grass.
+
+        Runs after all district/access roads are added and before buildings
+        are placed, then the road index is rebuilt so the building-perimeter
+        clearance test sees the new geometry. Sweeps repeat until stable
+        (a trim can expose a neighbour's tip) with a cap; each sweep walks
+        roads in fixed index order with no RNG, so the output is
+        byte-identical for a fixed seed.
+        """
+        for k in ("attached_snap", "attached_extend", "attached_trim",
+                  "attached_delete"):
+            self.stats[k] = 0
+        for _sweep in range(10):
+            self._attach_delete = []
+            changed = self._attach_sweep()
+            if self._attach_delete:
+                for i in sorted(set(self._attach_delete), reverse=True):
+                    dead = id(self.roads[i])
+                    self.no_attach_ids = set(
+                        k for k in self.no_attach_ids if k[0] != dead)
+                    del self.roads[i]
+                    del self.roles[i]
+                self.index_roads()
+                changed = True
+            if not changed:
+                break
+        print("endpoint attach: %d snaps, %d extends, %d trims, %d deletes" % (
+            self.stats["attached_snap"], self.stats["attached_extend"],
+            self.stats["attached_trim"], self.stats["attached_delete"]))
 
     # ---------------------------------------------------------- buildings
     def building_candidates(self, points):
@@ -2350,6 +2791,8 @@ class CityBuilder:
         self.build_landmark_access_roads()
         self.build_v4_access_roads()
         self.prune_orphan_streets()
+        self.index_roads()
+        self.attach_dangling_tips()
         self.index_roads()
         print("roads:", len(self.roads), "grid blocks:", len(self.grid_cells))
 

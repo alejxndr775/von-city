@@ -13,6 +13,10 @@ uniform vec3 asphalt_base = vec3(0.21, 0.215, 0.23);
 uniform vec3 asphalt_dark = vec3(0.09, 0.095, 0.105);
 uniform vec3 asphalt_light = vec3(0.33, 0.33, 0.34);
 
+// Procedural detail budget (quality.gd `shader_detail`); see road_asphalt.
+// 3 = extreme (same stack; the warm grade is on every tier).
+uniform int detail_level = 2;
+
 void vertex() {
 	world_xz = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xz;
 }
@@ -61,14 +65,34 @@ void fragment() {
 	// Half-scale (2x denser) vs the road so the aggregate reads grainier.
 	vec2 w = world_xz * 2.0;
 	// --- same octaves as road_asphalt.gdshader, same offsets ---
-	float patch = fbm(w * 0.0011);
-	float mottle = vnoise(w * 0.011);
-	float grain = vnoise(w * 0.038 + vec2(7.7, 3.1));
-	float grain2 = vnoise(w * 0.085 + vec2(1.3, 9.7));
-	float stone = vnoise(w * 0.16 + vec2(3.1, 8.7));
-	float stone_b = vnoise(w * 0.16 + vec2(13.3, 1.1));
-	float sand = vnoise(w * 0.31 + vec2(9.2, 1.7));
-	float sand_b = vnoise(w * 0.31 + vec2(4.4, 11.9));
+	float patch;
+	float mottle;
+	float grain;
+	float grain2;
+	float stone;
+	float stone_b;
+	float sand;
+	float sand_b;
+	if (detail_level >= 2) {
+		patch = fbm(w * 0.0011);
+		mottle = vnoise(w * 0.011);
+		grain = vnoise(w * 0.038 + vec2(7.7, 3.1));
+		grain2 = vnoise(w * 0.085 + vec2(1.3, 9.7));
+		stone = vnoise(w * 0.16 + vec2(3.1, 8.7));
+		stone_b = vnoise(w * 0.16 + vec2(13.3, 1.1));
+		sand = vnoise(w * 0.31 + vec2(9.2, 1.7));
+		sand_b = vnoise(w * 0.31 + vec2(4.4, 11.9));
+	} else {
+		// Same lean path as the road: three samples feed every grain term.
+		patch = vnoise(w * 0.0011);
+		mottle = vnoise(w * 0.011);
+		grain = vnoise(w * 0.038 + vec2(7.7, 3.1));
+		grain2 = grain;
+		stone = vnoise(w * 0.16 + vec2(3.1, 8.7));
+		stone_b = stone;
+		sand = stone;
+		sand_b = grain;
+	}
 
 	// Paint base with the same tonal/grain multipliers as asphalt so the
 	// bars share the road's brightness variation instead of reading flat.
@@ -106,13 +130,25 @@ void fragment() {
 
 	// Patchy wear: paint thins to reveal asphalt, plus fine nibbling so
 	// bar faces resolve crisply up close (same family as road paint wear).
-	float chip = fbm3(w * 0.006 + vec2(13.7, 5.2));
-	float chip_fine = vnoise(w * 0.05 + vec2(7.9, 21.3));
+	float chip = detail_level >= 2 ? fbm3(w * 0.006 + vec2(13.7, 5.2)) : mottle;
+	float chip_fine = detail_level >= 2 ? vnoise(w * 0.05 + vec2(7.9, 21.3)) : stone;
 	float keep = mix(0.55, 1.0, smoothstep(0.25, 0.75, chip + 0.18));
 	vec3 col = mix(asphalt, paint, keep);
 	col *= mix(0.75, 1.0, smoothstep(0.3, 0.7, chip_fine + 0.15));
+	// Warm grade on every tier: match the road's warm tint.
+	col *= vec3(1.035, 1.0, 0.93);
+
+	// Asphalt underneath stays matte; the painted bars get the same broad,
+	// rough glass-bead specular lobe as the road markings (see
+	// road_asphalt.gdshader), fading back to asphalt where paint is thin.
+	float paint_rough = 0.56;
+	paint_rough += (chip - 0.5) * 0.18; // aged/burnished paint
+	paint_rough += (mottle - 0.5) * 0.06;
+	paint_rough += (stone - 0.5) * 0.09; // aggregate showing through thin paint
+	paint_rough = clamp(paint_rough, 0.32, 0.86);
 
 	float rough = 0.85 + (stone - 0.5) * 0.10 + (sand - 0.5) * 0.08;
+	rough = mix(rough, paint_rough, keep);
 
 	// Same micro normal perturbation as the road.
 	float nx = (stone - 0.5) * 0.16 + (sand - sand_b) * 0.12;
@@ -121,5 +157,8 @@ void fragment() {
 
 	ALBEDO = col;
 	ROUGHNESS = clamp(rough, 0.0, 1.0);
-	SPECULAR = 0.3;
+	// Bead-loaded paint reflects more light than bare asphalt while the
+	// rough lobe above keeps the highlight broad (no mirror sheen).
+	float paint_spec = mix(0.42, 0.80, 1.0 - paint_rough);
+	SPECULAR = mix(0.30, paint_spec, keep);
 }

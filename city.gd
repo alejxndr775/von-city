@@ -52,7 +52,7 @@ const DEFAULT_MAP_PATH := "res://large_city.json"
 # Bump when the shipped default city changes shape. Older user saves are
 # backed up (not deleted) so a returning player still sees the new map
 # instead of yesterday's auto-save hiding it forever.
-const DEFAULT_MAP_VERSION := 15
+const DEFAULT_MAP_VERSION := 16
 
 const ROOFS = [
 	Color(0.58, 0.59, 0.62), # concrete gray
@@ -277,9 +277,92 @@ const MEDIAN_CLEAR_HALF := MEDIAN_W * 0.5 + MEDIAN_SLOPE_RUN
 # both the junction and the waiting zebra paint.
 const MEDIAN_END_SETBACK := 100.0 * MAP_SCALE
 const MEDIAN_END_MARGIN := 40.0 * MAP_SCALE
+# Minimum authored width before a `divider == "median"` road gets a raised
+# island: the island top plus its skirt on both sides, plus one lane of room.
+# Shared by the median splitter (city.gd), the shader's median paint band
+# (city_3d.gd) and the AI lane centres (traffic.gd) - keep all three on this
+# helper, or a divided avenue ends up with an island in one system and none in
+# the other.
+const MEDIAN_ISLAND_MIN_WIDTH := MEDIAN_W + MEDIAN_SLOPE_RUN * 2.0 \
+	+ 400.0 * MAP_SCALE
+
+
+## True when a road of this authored width actually carries a raised median
+## island (see MEDIAN_ISLAND_MIN_WIDTH). Narrower "median" roads keep their
+## paint, so the divider must be consulted through this helper everywhere.
+static func median_island_qualifies(width: float) -> bool:
+	return width >= MEDIAN_ISLAND_MIN_WIDTH
+
 # Near-parallel roads (|tangent dot| above this) are sibling carriageways,
 # never crossings, so they do not gap an avenue's medians.
 const MEDIAN_PARALLEL_DOT := 0.86
+# Tangential merge (slip-road / on-ramp) detection band. get_junctions_for()
+# skips every segment pair whose crossing angle is under 20 degrees
+# (|cross| < 0.342) so OSM block splits and dual carriageways never stamp
+# junction discs; get_merge_points() owns exactly that skipped band for
+# endpoint-into-interior joins. The lower bound (~8 degrees, |cross| > 0.139)
+# keeps genuinely collinear continuations out: a road ending onto its own
+# line is a seam, not a merge mouth.
+const MERGE_MIN_SIN := 0.139
+const MERGE_MAX_SIN := 0.342
+# Corridor slack: the merge nose must land inside the host asphalt
+# (authored half-width grown by the 3D ribbon shoulder) plus two samples of
+# centerline granularity, so a nose sitting on the pavement edge still counts.
+const MERGE_CORRIDOR_SLACK := 120.0 * MAP_SCALE
+# Query reach slack past both asphalt half-widths when hunting host roads
+# for one joining endpoint (the query is indexed, so generosity is cheap).
+const MERGE_REACH_SLACK := 200.0 * MAP_SCALE
+# Node snap for the host-continuation test: matches the 150px endpoint
+# tolerance _project_roads_at reports as at_end, so a partner leg meeting
+# the host at the same node is always found.
+const MERGE_NODE_SNAP := 150.0 * MAP_SCALE
+# Endpoint-table cell for the node-leg grid below. Well above twice the
+# node snap, so the 3x3 neighbourhood around an endpoint always holds
+# every leg that can partner with it or fork at its node.
+const MERGE_LEG_CELL := 700.0 * MAP_SCALE
+# Partner legs continuing the host street through the nose must agree to
+# within the same band the junction pass skips. 0.925 (about 22 degrees)
+# is deliberately a hair wider than the 20-degree junction skip: a
+# same-street bend of almost exactly 20 degrees (consecutive pieces of one
+# authored road) must still read as a seam, or its paint would be cut.
+const MERGE_PARTNER_DOT := 0.925
+# End-to-end street-joint (SEAM) kink band. get_junctions_for() skips every
+# crossing under 20 degrees, so two butt-ended asphalt ribbons meeting at a
+# bend get no junction disc and their end cross-sections leave a grass wedge
+# between them (the beltway's split pieces are the loudest case). The lower
+# bound (~2 degrees, |cross| > 0.035) keeps perfectly straight splits out:
+# their capsule overlap is already seamless, and a patch there would bury
+# live paint under plain asphalt. The upper bound is the junction skip:
+# anything steeper already stamps a real disc with its own continuation
+# patch, so a seam entry would double-cover. Same units as the merge band
+# above (sine of the kink angle between the two flow directions).
+const SEAM_MIN_SIN := 0.035
+
+
+## Tangent of a polyline at its start (at_start) or end, pointing AWAY from
+## the endpoint. sample_curve can emit the control point twice at a road end,
+## so pts[0] == pts[1]; the naive difference is then zero and any endpoint
+## tangent derived from it vanishes - which silently hides that road from the
+## merge and seam detectors. Walk to the first sample that actually differs so
+## every road contributes a usable leg.
+static func _leg_dir(pts: PackedVector2Array, at_start: bool) -> Vector2:
+	var n := pts.size()
+	if n < 2:
+		return Vector2.ZERO
+	if at_start:
+		var a: Vector2 = pts[0]
+		for k in range(1, n):
+			var d: Vector2 = pts[k] - a
+			if d.length_squared() >= 1.0:
+				return d.normalized()
+		return Vector2.ZERO
+	var b: Vector2 = pts[n - 1]
+	for k in range(n - 2, -1, -1):
+		var d2: Vector2 = b - pts[k]
+		if d2.length_squared() >= 1.0:
+			return d2.normalized()
+	return Vector2.ZERO
+const SEAM_MAX_SIN := MERGE_MAX_SIN
 const CROSSWALK_LENGTH_DEFAULT := 360.0 * MAP_SCALE # along-road depth of the zebra
 const CROSSWALK_WIDEN := 1.5 # rendered bar length multiplier (matches city_3d)
 const CROSSWALK_SETBACK := 480.0 * MAP_SCALE # auto zebra distance outside junction asphalt
@@ -295,6 +378,34 @@ const CROSSWALK_MIN_STREET_W := 900.0 * MAP_SCALE # auto zebras only on ribbons 
 # two in sync (a real arm can sit a sample or a deduped crossing off the
 # stored point; a grazing neighbour sits far outside it).
 const JUNCTION_ARM_CENTERLINE_TOL := 25.0 * MAP_SCALE
+
+# ------------------------------------------------------- freeform surfaces
+# Phase 1 road overhaul: editable flat pavement polygons and raised island
+# polygons. They own appearance only; traffic, routing and collision stay on
+# `roads`. See docs/specs/PHASE_1.md.
+const PAVEMENT_MATERIALS: Array = ["asphalt", "concrete", "brick", "grass", "gravel"]
+const ISLAND_SURFACES: Array = ["concrete", "brick", "grass", "asphalt"]
+const ISLAND_CURBS: Array = ["vertical", "sloped", "flush"]
+const PAVEMENT_MIN_POINTS := 3
+const PAVEMENT_MAX_POINTS := 128
+const PAVEMENT_MIN_AREA := 5000.0 * MAP_SCALE * MAP_SCALE
+const ISLAND_MIN_AREA := 3000.0 * MAP_SCALE * MAP_SCALE
+const ISLAND_HEIGHT_DEFAULT := 26.0 * MAP_SCALE
+const ISLAND_HEIGHT_MIN := 8.0 * MAP_SCALE
+const ISLAND_HEIGHT_MAX := 90.0 * MAP_SCALE
+const ISLAND_SLOPE_RUN := 60.0 * MAP_SCALE
+const SURFACE_MASK_FADE := 30.0 * MAP_SCALE
+
+# Freeform flat paved surfaces. Each: {"points": Array[Vector2],
+# "material": String, "tint": String, "layer": int}.
+var pavements: Array = []
+# Freeform raised walkable surfaces. Each: {"points": Array[Vector2],
+# "surface": String, "color": String, "height": float, "curb": String,
+# "solid": bool}. `solid` is stored but has no effect until Phase 4.
+var islands: Array = []
+# Cached AABB+polygon maskers shared by the ribbon/sidewalk/editor passes.
+var _surface_maskers: Array = []
+var _surface_mask_sig := -1
 
 # Filled in _ready: Array of Dictionary {pos: Vector2, size: Vector2,
 # height: float, color: Color}. city_3d.gd builds one BoxMesh per entry.
@@ -457,6 +568,10 @@ func clear_map() -> void:
 	props.clear()
 	roads.clear()
 	crosswalks.clear()
+	pavements.clear()
+	islands.clear()
+	_surface_mask_sig = -1
+	_surface_maskers.clear()
 	_notify_changed()
 
 
@@ -852,6 +967,447 @@ func _junction_arm_count(polys: Array, seg_idx: Dictionary,
 		var at_end := bool(e["at_end"])
 		arms += 1 if at_end else 2
 	return arms
+
+
+## Tangential merges: every place where one road ENDS by joining the middle
+## of another (slip-road / on-ramp noses, gateway diverges). Returns one
+## Dictionary per merge: {pos, host, join, dir, host_dir, angle, half,
+## join_half, layer}, where pos is the joining road's endpoint (the merge
+## nose), host/join are polyline indices, dir is the flow direction through
+## the nose (into the joining road for a diverge start, out of it into the
+## host for a merge end), host_dir is the host tangent aligned with dir,
+## 0..PI/2), half is the host asphalt half-width, join_half the joining
+## road's, and layer the shared grade layer.
+## WHY this exists alongside junctions: get_junctions_for() deliberately skips
+## every segment pair crossing under 20 degrees (OSM splits one straight
+## street into one way per block, so collinear ways only touch end-to-end
+## mid-block; dual carriageways overlap). A ramp that merges tangentially
+## therefore never stamps a junction disc, and with no disc the paint masks
+## never engage and get_median_runs() never splits the host island, which
+## then runs through the merge mouth as a concrete spike. The 20-degree skip
+## MUST stay (real discs at freeway merges would cut zebras, stop bars and
+## corner fillets into the gore), so merges are a SEPARATE derived concept:
+## no zebras, no stop bars, no fillets, no turn arms, no junction discs.
+## Detection rules (one indexed query per endpoint, never O(roads^2)):
+## - Only road ENDPOINTS join; a candidate host is found through the shared
+##   segment index (_project_roads_at) with reach = widest host half-width +
+##   this road's half-width + slack, so Detroit-scale maps stay cheap.
+## - Same grade layer only: an overpass endpoint above another deck is not a
+##   merge, exactly like the junction grade rule.
+## - The nose must sit inside the host asphalt corridor (perpendicular
+##   distance under the host half-width + slack): the joining road really
+##   lands on the host pavement, not kilometres away.
+## - The nose must be INTERIOR to the host (the host centerline continues
+##   past it). If the host also ENDS there (at_end), this is usually a
+##   collinear split-way seam (consecutive OSM pieces touching end to end)
+##   whose paint keeps its capsule overlap across the seam, NOT a merge.
+##   EXCEPTION: the host street demonstrably continues through the node via
+##   a near-collinear partner leg (see _merge_host_continues). This is what
+##   the beltway gateways need: the generator lands every slip-road nose
+##   EXACTLY on a beltway segment joint, so both host pieces report at_end
+##   there even though the highway runs straight through. Without the
+##   partner test every genuine gateway merge is skipped; without the skip,
+##   every OSM block seam would list. The same street is also recognised
+##   when the JOIN road runs on the host's own line at the host's own width
+##   (overlap, or an arrival meeting a departure): the one exception is a
+##   fork nose, where two same-line legs both arrive at (or both leave) a
+##   node that a third leg meets (see _merge_node_degree).
+## - The acute angle between the joining travel direction and the aligned
+##   host tangent must sit inside (MERGE_MIN_SIN, MERGE_MAX_SIN): above ~8
+##   degrees so collinear continuations are excluded, below 20 degrees so
+##   the band complements the junction skip exactly (anything steeper
+##   already stamps a real disc and needs no merge entry).
+## Dedupe is one entry per (host, join, endpoint) triple: a short connector
+## whose both ends land on other roads legitimately yields two entries
+## (one diverge, one merge).
+static func get_merge_points(polys: Array, seg_idx: Dictionary = {}) -> Array:
+	var out: Array = []
+	if polys.is_empty():
+		return out
+	if seg_idx.is_empty():
+		seg_idx = build_segment_index(polys)
+	# Widest asphalt half-width on the map: one reach per joining endpoint
+	# then covers every possible host corridor with room to spare.
+	var max_half := 0.0
+	for pd in polys:
+		max_half = maxf(max_half,
+			float((pd as Dictionary)["width"]) * 0.5 + ROAD_SHOULDER_W)
+	var seen := {}
+	# Every road endpoint once (pos + flow direction through the node +
+	# layer + owner): the host-continuation test below needs the legs that
+	# meet at a shared node, and rebuilding this per at_end host would
+	# re-walk every polyline. Flow convention matches dir below: at a
+	# start endpoint traffic leaves the node into the road, at an end
+	# endpoint it arrives from the road into the node.
+	var node_legs: Array = []
+	for ri in range(polys.size()):
+		var pd0: Dictionary = polys[ri]
+		var epts: PackedVector2Array = pd0["pts"]
+		if epts.size() < 2:
+			continue
+		var elayer := int(pd0.get("layer", 0))
+		# Endpoint tangent: sample_curve can emit the control point twice at
+		# a road end, so pts[0] == pts[1] and the naive difference is zero -
+		# a zero-length direction drops this road's leg from the table and
+		# hides every merge / seam at that end. Skip the duplicates.
+		var d0 := _leg_dir(epts, true)
+		if d0.length_squared() >= 0.5:
+			node_legs.append({"pos": epts[0], "dir": d0,
+				"layer": elayer, "road": ri})
+		var d1 := _leg_dir(epts, false)
+		if d1.length_squared() >= 0.5:
+			node_legs.append({"pos": epts[epts.size() - 1],
+				"dir": d1, "layer": elayer, "road": ri})
+	# Grid over the endpoint table: the host-continuation scan and the
+	# node-degree check below both need "legs near E", and a linear walk
+	# over every endpoint per at_end host is quadratic on dense OSM maps
+	# (Detroit: ~4600 endpoints x thousands of at_end candidates). The
+	# cell is well above twice the node snap, so the 3x3 neighbourhood
+	# around E always holds every relevant leg.
+	var leg_grid := {}
+	for li in range(node_legs.size()):
+		var lp: Vector2 = (node_legs[li] as Dictionary)["pos"]
+		var lk := Vector2i(int(floor(lp.x / MERGE_LEG_CELL)),
+			int(floor(lp.y / MERGE_LEG_CELL)))
+		if not leg_grid.has(lk):
+			leg_grid[lk] = []
+		(leg_grid[lk] as Array).append(li)
+	for bi in range(polys.size()):
+		var bd: Dictionary = polys[bi]
+		var bpts: PackedVector2Array = bd["pts"]
+		if bpts.size() < 2:
+			continue
+		var blayer := int(bd.get("layer", 0))
+		var bhalf := float(bd["width"]) * 0.5 + ROAD_SHOULDER_W
+		var reach := max_half + bhalf + MERGE_REACH_SLACK
+		for end_i in range(2):
+			var E: Vector2 = bpts[0] if end_i == 0 \
+				else bpts[bpts.size() - 1]
+			# Flow direction THROUGH the nose: into the joining road for a
+			# diverge start, out of it into the host for a merge end. The
+			# paint pass needs this orientation for the gore wedge.
+			var leg: Vector2 = (bpts[1] - bpts[0]) if end_i == 0 \
+				else (bpts[bpts.size() - 1] - bpts[bpts.size() - 2])
+			if leg.length_squared() < 1.0:
+				continue
+			var dir: Vector2 = leg / leg.length()
+			for e in _project_roads_at(E, polys, seg_idx, reach):
+				var hi := int(e["idx"])
+				if hi == bi:
+					continue # own centerline (a loop closing on itself)
+				var hd: Dictionary = polys[hi]
+				if int(hd.get("layer", 0)) != blayer:
+					continue # grade-separated deck: overpass, not a merge
+				var hhalf := float(e["half"])
+				var tol := hhalf + MERGE_CORRIDOR_SLACK
+				if float(e["d2"]) >= tol * tol:
+					continue # nose lands off the host pavement
+				if bool(e["at_end"]) and not _merge_host_continues(
+						hd["pts"], E, blayer, bi, hi, node_legs, leg_grid):
+					continue # host genuinely ends here: split-way seam or
+					# dead end, never a merge mouth
+				# B runs on the host's own line at the host's own width:
+				# the same street, not a joining road. One leg arrives at
+				# the node and the other departs on the same line (beltway
+				# segments, OSM block splits); same-width consecutive pieces
+				# are one street, and a same-line overlap (dual-carriageway
+				# overlap, restriped OSM pieces) never opens a gore either.
+				# A genuine join is a leg landing on its host at an angle.
+				# Roles must agree for the kink case below: two legs both
+				# arriving at (or both leaving) a degree-2 node is an
+				# artificially split through street (both legs terminate,
+				# nothing else meets there); a real fork nose has a third
+				# leg at the node. The width bar is what saves the real
+				# gateway gore: at a slip nose the ramp (640) never matches
+				# the beltway (2880), while the beltway's own next piece
+				# matches exactly.
+				var h_role := -1
+				if int(e.get("end_sign", 0)) == 1:
+					h_role = 0
+				elif int(e.get("end_sign", 0)) == -1:
+					h_role = 1
+				var hflow := _merge_end_flow(hd["pts"], h_role) \
+					if h_role != -1 else Vector2.ZERO
+				if h_role == -1:
+					var ht0: Vector2 = e["tangent"]
+					hflow = ht0 if ht0.dot(dir) >= 0.0 else -ht0
+				var bw := float(bd["width"])
+				var hw := float(hd["width"])
+				if hflow.length_squared() > 0.5 \
+						and absf(hflow.dot(dir)) >= MERGE_PARTNER_DOT \
+						and absf(bw - hw) <= 120.0 * MAP_SCALE \
+							+ 0.1 * maxf(bw, hw):
+					if h_role == -1:
+						continue # overlap on the host line, not a join
+					if end_i != h_role:
+						continue # same street continuing: arrival meets
+						# departure
+					if _merge_node_degree(E, blayer, node_legs,
+							leg_grid) <= 2:
+						continue # kink in an artificially split street,
+						# not a fork nose
+				var ht: Vector2 = e["tangent"]
+				var ah: Vector2 = ht if ht.dot(dir) >= 0.0 else -ht
+				var s := absf(dir.cross(ah))
+				if s <= MERGE_MIN_SIN or s >= MERGE_MAX_SIN:
+					continue # collinear continuation, or steep enough to
+					# stamp a real junction disc already
+				var key := "%d_%d_%d" % [hi, bi, end_i]
+				if seen.has(key):
+					continue
+				seen[key] = true
+				out.append({"pos": E, "host": hi, "join": bi,
+					"dir": dir, "host_dir": ah,
+					"angle": asin(clampf(s, 0.0, 1.0)),
+					"half": hhalf, "join_half": bhalf, "layer": blayer})
+	return out
+
+
+## Does the host street continue through node E? H is a host candidate that
+## ENDS at E (at_end); this returns true when a DIFFERENT road's endpoint
+## meets E on the same grade with a near-collinear flow direction, i.e. H
+## is one piece of a through street (beltway segments touching end to end
+## exactly under a gateway slip nose), not a genuine termination. The join
+## road itself is excluded: at a fork nose the joining leg always meets its
+## own endpoint, which must never vouch for the host. node_legs is the
+## precomputed endpoint table from get_merge_points (flow convention: start
+## legs point into the road, end legs arrive from it, so two pieces of one
+## street agree in sense and dot near +1). The collinearity bar is the same
+## band the junction pass skips, widened slightly (MERGE_PARTNER_DOT, about
+## 22 degrees): a cross street or a turning leg cannot qualify, and a pure
+## seam with no third leg finds no partner at all.
+static func _merge_host_continues(hpts: PackedVector2Array, E: Vector2,
+		layer: int, join_road: int, host_road: int, node_legs: Array,
+		leg_grid: Dictionary) -> bool:
+	var hleg := _merge_end_flow(hpts,
+		0 if E.distance_to(hpts[0]) <= E.distance_to(hpts[hpts.size() - 1]) else 1)
+	if hleg.length_squared() < 0.5:
+		return false
+	var gx := int(floor(E.x / MERGE_LEG_CELL))
+	var gy := int(floor(E.y / MERGE_LEG_CELL))
+	for cx in range(gx - 1, gx + 2):
+		for cy in range(gy - 1, gy + 2):
+			var cell: Variant = leg_grid.get(Vector2i(cx, cy))
+			if cell == null:
+				continue
+			for li in (cell as Array):
+				var qd: Dictionary = node_legs[int(li)]
+				if int(qd["road"]) == host_road or int(qd["road"]) == join_road:
+					continue
+				if int(qd["layer"]) != layer:
+					continue
+				if (qd["pos"] as Vector2).distance_to(E) > MERGE_NODE_SNAP:
+					continue
+				if absf(hleg.dot(qd["dir"] as Vector2)) >= MERGE_PARTNER_DOT:
+					return true
+	return false
+
+
+## Distinct roads with an endpoint at node E (same grade layer): 2 is one
+## street passing through (or kinking at) the node, 3+ is a fork or a
+## junction. Grid-walked like the continuation test above.
+static func _merge_node_degree(E: Vector2, layer: int, node_legs: Array,
+		leg_grid: Dictionary) -> int:
+	var seen := {}
+	var gx := int(floor(E.x / MERGE_LEG_CELL))
+	var gy := int(floor(E.y / MERGE_LEG_CELL))
+	for cx in range(gx - 1, gx + 2):
+		for cy in range(gy - 1, gy + 2):
+			var cell: Variant = leg_grid.get(Vector2i(cx, cy))
+			if cell == null:
+				continue
+			for li in (cell as Array):
+				var qd: Dictionary = node_legs[int(li)]
+				if int(qd["layer"]) != layer:
+					continue
+				if (qd["pos"] as Vector2).distance_to(E) > MERGE_NODE_SNAP:
+					continue
+				seen[int(qd["road"])] = true
+	return seen.size()
+
+
+## Flow direction at one endpoint of a polyline (role 0 = start leg,
+## pointing into the road; role 1 = end leg, arriving from it). Zero vector
+## when that end leg is degenerate.
+static func _merge_end_flow(pts: PackedVector2Array, role: int) -> Vector2:
+	if pts.size() < 2:
+		return Vector2.ZERO
+	var leg: Vector2 = (pts[1] - pts[0]) if role == 0 \
+		else (pts[pts.size() - 1] - pts[pts.size() - 2])
+	if leg.length_squared() < 1.0:
+		return Vector2.ZERO
+	return leg / leg.length()
+
+
+## End-to-end street joints: every place where one road's END meets another
+## road's START (or vice versa) on the same grade layer with a kink between
+## ~2 and 20 degrees. Returns one Dictionary per seam: {pos_a, pos_b, a, b,
+## dir_a, dir_b, half_a, half_b, layer}, where pos_a/pos_b are the two legs'
+## own endpoints (the butt ends of the two asphalt ribbons), a/b are the
+## polyline indices, dir_a/dir_b are the flow directions through the joint
+## (arrival into the node along the ending road, departure out of it along
+## the starting road) and half_a/half_b are the asphalt half-widths grown by
+## the 3D ribbon shoulder, so the 3D pass can span both cross-sections.
+## WHY this exists alongside junctions and merges: get_junctions_for()
+## deliberately skips every segment pair crossing under 20 degrees (OSM
+## block splits and dual carriageways would otherwise stamp discs into
+## straight roads), so two pieces of one street meeting around a bend get no
+## junction disc — and with no disc the continuation-patch pass never fires
+## there. The two butt-ended ribbons leave a wedge of bare ground between
+## their end cross-sections (the beltway is authored as ~32 separate pieces,
+## so every piece joint shows it). A seam is a DERIVED concept, exactly like
+## a merge: never stored in the schema, never painted, never a zebra, stop
+## bar, fillet, turn arm or junction disc — just the wedge fill.
+## Detection rules (endpoint table + grid only, no segment-index queries, so
+## the pass costs a few ms: one linear walk over the polylines plus one
+## neighbourhood scan per endpoint):
+## - Both legs must END at the shared node (within MERGE_NODE_SNAP, the same
+##   tolerance the merge host test uses), on the same grade layer. A leg that
+##   merely passes the node is merge/junction territory, not a seam.
+## - The pair must be one street continuing: an arrival meets a departure
+##   (roles differ) with near-collinear flow (dot >= MERGE_PARTNER_DOT, the
+##   same same-street bar the merge host test uses) at a matching width
+##   (the merge overlap rule: within 120px + 10%). A fork nose, a dead-end
+##   meeting or two different streets end to end never qualify.
+## - The kink must sit inside (SEAM_MIN_SIN, SEAM_MAX_SIN): a straight split
+##   needs no patch, and anything at/above 20 degrees already stamps a real
+##   disc (whose continuation patch owns that wedge).
+## - The node must not sit inside a same-layer junction disc: a disc there
+##   (e.g. a third leg crossing steeply) already pours asphalt over the
+##   wedge, so a seam entry would double-cover.
+static func get_seam_points(polys: Array, junctions: Array = []) -> Array:
+	var out: Array = []
+	if polys.is_empty():
+		return out
+	# Every road endpoint once (pos + flow direction through the node +
+	# layer + owner + role): arrival legs (role 1) point into the node,
+	# departure legs (role 0) point out of it, so two pieces of one street
+	# agree in sense and dot near +1. Same table shape as the merge pass;
+	# built separately (not shared) so the merge code path stays untouched.
+	var node_legs: Array = []
+	for ri in range(polys.size()):
+		var pd0: Dictionary = polys[ri]
+		var epts: PackedVector2Array = pd0["pts"]
+		if epts.size() < 2:
+			continue
+		var elayer := int(pd0.get("layer", 0))
+		# Endpoint tangent: sample_curve can emit the control point twice at a
+		# road end, so pts[0] == pts[1] and the naive difference is zero.
+		# A zero-length direction drops the leg entirely, which silently
+		# hides that road's junction/merge/seam - walk to the first sample
+		# that actually differs.
+		var d0 := _leg_dir(epts, true)
+		if d0.length_squared() >= 0.5:
+			node_legs.append({"pos": epts[0], "dir": d0,
+				"layer": elayer, "road": ri, "role": 0})
+		var d1 := _leg_dir(epts, false)
+		if d1.length_squared() >= 0.5:
+			node_legs.append({"pos": epts[epts.size() - 1],
+				"dir": d1, "layer": elayer, "road": ri,
+				"role": 1})
+	# Same cell as the merge leg grid: well above twice the node snap, so
+	# the 3x3 neighbourhood around an endpoint holds every leg that can
+	# share its node. Each unordered leg pair is visited exactly once, so
+	# no dedupe table is needed.
+	var leg_grid := {}
+	for li in range(node_legs.size()):
+		var lp: Vector2 = (node_legs[li] as Dictionary)["pos"]
+		var lk := Vector2i(int(floor(lp.x / MERGE_LEG_CELL)),
+			int(floor(lp.y / MERGE_LEG_CELL)))
+		if not leg_grid.has(lk):
+			leg_grid[lk] = []
+		(leg_grid[lk] as Array).append(li)
+	for ai in range(node_legs.size()):
+		var a: Dictionary = node_legs[ai]
+		var apos: Vector2 = a["pos"]
+		var alayer := int(a["layer"])
+		var gx := int(floor(apos.x / MERGE_LEG_CELL))
+		var gy := int(floor(apos.y / MERGE_LEG_CELL))
+		for cx in range(gx - 1, gx + 2):
+			for cy in range(gy - 1, gy + 2):
+				var cell: Variant = leg_grid.get(Vector2i(cx, cy))
+				if cell == null:
+					continue
+				for bi in (cell as Array):
+					if int(bi) <= ai:
+						continue # each unordered leg pair once
+					var b: Dictionary = node_legs[int(bi)]
+					if int(b["layer"]) != alayer:
+						continue # grade-separated decks never seam
+					var bpos: Vector2 = b["pos"]
+					if bpos.distance_to(apos) > MERGE_NODE_SNAP:
+						continue
+					var ar := int(a["road"])
+					var br := int(b["road"])
+					if ar == br and int(a["role"]) == int(b["role"]):
+						continue # same endpoint twice
+					if int(a["role"]) == int(b["role"]):
+						continue # not one street continuing: two
+						# arrivals or two departures is a fork nose or
+						# a dead-end meeting, never a through joint
+					var adir: Vector2 = a["dir"]
+					var bdir: Vector2 = b["dir"]
+					if adir.dot(bdir) < MERGE_PARTNER_DOT:
+						continue # flows disagree: not the same street
+					var s := absf(adir.cross(bdir))
+					if s <= SEAM_MIN_SIN or s >= SEAM_MAX_SIN:
+						continue # straight split (no wedge), or steep
+						# enough to stamp a real junction disc already
+					var aw := float((polys[ar] as Dictionary)["width"])
+					var bw := float((polys[br] as Dictionary)["width"])
+					if absf(aw - bw) > 120.0 * MAP_SCALE \
+							+ 0.1 * maxf(aw, bw):
+						continue # different streets end to end
+					# A same-layer junction disc whose interior swallows the node
+					# already pours asphalt across the wedge (its ribbons and
+					# fillets overlap the whole disc), so a seam entry would
+					# double-cover. The test is deliberately tight (node plus
+					# half a carriageway inside the disc): discs that merely
+					# sit NEARBY — a gateway crossing a few hundred px away —
+					# do not cover the wedge, and skipping the seam would
+					# leave the grass band in place.
+					var mid := (apos + bpos) * 0.5
+					var covered := false
+					for j in junctions:
+						var jd: Dictionary = j
+						if int(jd.get("layer", 0)) != alayer:
+							continue
+						if mid.distance_to(jd["pos"]) \
+								+ 0.5 * maxf(aw, bw) <= float(jd["half"]):
+							covered = true
+							break
+					if covered:
+						continue
+					# Normalize the roles: "a" must be the ARRIVAL leg (the
+					# road that ENDS at the node) and "b" the DEPARTURE leg
+					# (the road that STARTS there). The 3D wedge-fill pass
+					# assumes that order - it fills the sector "ahead of A,
+					# behind B" - and the leg table is built in road order,
+					# so half the pairs would otherwise arrive with the
+					# roles swapped and the patch would land on the wrong
+					# side of the joint.
+					var oa := ar
+					var ob := br
+					var opa := apos
+					var opb := bpos
+					var oda := adir
+					var odb := bdir
+					var oha := aw * 0.5 + ROAD_SHOULDER_W
+					var ohb := bw * 0.5 + ROAD_SHOULDER_W
+					if int(a["role"]) != 1:
+						oa = br
+						ob = ar
+						opa = bpos
+						opb = apos
+						oda = bdir
+						odb = adir
+						oha = bw * 0.5 + ROAD_SHOULDER_W
+						ohb = aw * 0.5 + ROAD_SHOULDER_W
+					out.append({"pos_a": opa, "pos_b": opb,
+						"a": oa, "b": ob, "dir_a": oda, "dir_b": odb,
+						"half_a": oha, "half_b": ohb,
+						"layer": alayer})
+	return out
 
 
 ## Closest centerline frame to p: d2, arc s, tangent, point, at_end,
@@ -1353,6 +1909,113 @@ static func _signed_area(poly: PackedVector2Array) -> float:
 		var q := poly[(i + 1) % poly.size()]
 		s += p.x * q.y - q.x * p.y
 	return s * 0.5
+
+
+# ---------------------------------------------------- freeform surface maths
+
+## Convert an in-memory surface points array to a PackedVector2Array.
+static func surface_poly(d: Dictionary) -> PackedVector2Array:
+	var arr: Array = d.get("points", [])
+	return PackedVector2Array(arr)
+
+
+## Tight AABB of a polygon (no fade growth; callers grow by their own reach).
+static func surface_bounds(poly: PackedVector2Array) -> Rect2:
+	if poly.is_empty():
+		return Rect2()
+	var r := Rect2(poly[0], Vector2.ZERO)
+	for i in range(1, poly.size()):
+		r = r.expand(poly[i])
+	return r
+
+
+## Point-in-polygon with a cheap AABB precheck.
+static func point_in_surface(p: Vector2, poly: PackedVector2Array) -> bool:
+	if poly.size() < 3:
+		return false
+	if not surface_bounds(poly).has_point(p):
+		return false
+	return Geometry2D.is_point_in_polygon(p, poly)
+
+
+## 0 inside a pavement masker, smoothstep 0..1 over `fade` px outside it.
+## `maskers` entries are {"points": PackedVector2Array, "bounds": Rect2}.
+static func surface_keep(p: Vector2, maskers: Array, fade: float) -> float:
+	var keep := 1.0
+	for m in maskers:
+		var md: Dictionary = m
+		var bounds: Rect2 = md["bounds"]
+		if not bounds.grow(fade).has_point(p):
+			continue
+		var poly: PackedVector2Array = md["points"]
+		if Geometry2D.is_point_in_polygon(p, poly):
+			return 0.0
+		if fade <= 0.0 or poly.size() < 2:
+			continue
+		var best := 1e20
+		for i in range(poly.size()):
+			var q := Geometry2D.get_closest_point_to_segment(p,
+				poly[i], poly[(i + 1) % poly.size()])
+			best = minf(best, p.distance_squared_to(q))
+		var d := sqrt(best)
+		if d < fade:
+			keep = minf(keep, smoothstep(0.0, 1.0, d / fade))
+	return keep
+
+
+## True when p or either edge of a row band center sits inside a surface.
+## The row is `p ± u * half_w`.
+static func row_hits_surfaces(p: Vector2, u: Vector2, half_w: float,
+		maskers: Array) -> bool:
+	if maskers.is_empty():
+		return false
+	var a := p - u * half_w
+	var b := p + u * half_w
+	for m in maskers:
+		var md: Dictionary = m
+		var bounds: Rect2 = md["bounds"]
+		var poly: PackedVector2Array = md["points"]
+		if bounds.has_point(a) and Geometry2D.is_point_in_polygon(a, poly):
+			return true
+		if bounds.has_point(p) and Geometry2D.is_point_in_polygon(p, poly):
+			return true
+		if bounds.has_point(b) and Geometry2D.is_point_in_polygon(b, poly):
+			return true
+	return false
+
+
+## Validate/clean a freeform surface outline. Returns an empty array on any
+## failure so callers can keep the user's in-progress points and report it.
+static func clean_surface_polygon(points: Array,
+		min_area: float = PAVEMENT_MIN_AREA) -> PackedVector2Array:
+	var clean := PackedVector2Array()
+	for raw in points:
+		var q: Vector2
+		if raw is Vector2:
+			q = raw
+		elif raw is Array and (raw as Array).size() >= 2:
+			q = Vector2(float(raw[0]), float(raw[1]))
+		else:
+			continue
+		if clean.is_empty() or clean[clean.size() - 1].distance_to(q) > 1.0:
+			clean.append(q)
+	if clean.size() >= 2 and clean[0].distance_to(clean[clean.size() - 1]) < 1.0:
+		clean.remove_at(clean.size() - 1)
+	if clean.size() < PAVEMENT_MIN_POINTS or clean.size() > PAVEMENT_MAX_POINTS:
+		return PackedVector2Array()
+	if absf(_signed_area(clean)) < min_area:
+		return PackedVector2Array()
+	if Geometry2D.triangulate_polygon(clean).is_empty():
+		return PackedVector2Array()
+	return clean
+
+
+## Packed polygon -> Array[Vector2] for the in-memory surface dictionaries.
+static func _poly_to_points(poly: PackedVector2Array) -> Array:
+	var out: Array = []
+	for q in poly:
+		out.append(q)
+	return out
 
 
 ## Filleted copy of a simple polygon: every corner gets a tangent arc of
@@ -2176,19 +2839,33 @@ func get_road_frame() -> Dictionary:
 		var t2 := Time.get_ticks_msec()
 		var junctions := get_junctions_for(polys, seg_idx)
 		var t3 := Time.get_ticks_msec()
-		var zebras := get_auto_crosswalks_for(polys, junctions, seg_idx)
+		var merges := get_merge_points(polys, seg_idx)
 		var t4 := Time.get_ticks_msec()
-		zebras.append_array(crosswalks)
-		var medians := get_median_runs(polys, junctions, zebras, seg_idx)
+		var seams := get_seam_points(polys, junctions)
+		var t4b := Time.get_ticks_msec()
+		var zebras := get_auto_crosswalks_for(polys, junctions, seg_idx)
 		var t5 := Time.get_ticks_msec()
-		print("PROF frame polys=%d segidx=%d junc=%d zebra=%d median=%d ms" % [
-			t1 - t0, t2 - t1, t3 - t2, t4 - t3, t5 - t4])
+		zebras.append_array(crosswalks)
+		var medians := get_median_runs(polys, junctions, zebras, seg_idx,
+			merges)
+		var t6 := Time.get_ticks_msec()
+		print("PROF frame roads=%d segidx=%d junc=%d merge=%d seam=%d zebra=%d median=%d ms=%d(%d,%d,%d,%d,%d,%d)" % [
+			polys.size(), seg_idx.get("count", 0), junctions.size(),
+			merges.size(), seams.size(), zebras.size(), medians.size(),
+			t6 - t0, t1 - t0, t2 - t1, t3 - t2, t4 - t3, t4b - t4,
+			t5 - t4b])
 		# The shared frame stays lean: the pause-map road graph builds its own
 		# segment index for its one-time graph pass, then drops it. Retaining
 		# this grid (two cell dictionaries over every sampled segment) would
 		# cost tens of MB on the Detroit map for no runtime benefit.
+		# "merges" is derived (slip-road noses, see get_merge_points), never
+		# stored: like junctions it is rebuilt from the polylines on every
+		# layout change and is NOT part of the saved map schema. "seams" is
+		# derived the same way (end-to-end street joints, see
+		# get_seam_points): the 3D wedge-fill pass reads it, nothing else.
 		_road_frame = {"polys": polys, "junctions": junctions,
-			"zebras": zebras, "medians": medians}
+			"merges": merges, "seams": seams, "zebras": zebras,
+			"medians": medians}
 		_road_frame_dirty = false
 	return _road_frame
 
@@ -2215,10 +2892,20 @@ func get_parking_spots() -> Array:
 ## puts the same cars back in the same places. Slots stay clear of junction
 ## boxes and zebra paint, where parking is illegal anyway.
 static func build_parking_spots(polys: Array, junctions: Array,
-		zebras: Array) -> Array:
+		zebras: Array, seg_idx: Dictionary = {}) -> Array:
 	var out: Array = []
 	if polys.is_empty():
 		return out
+	# Corridor guard below needs the shared segment grid: one index build
+	# here (not one walk per slot per road) keeps the whole pass at nearby
+	# segments. Callers that already hold the road-frame grid may pass it in.
+	if seg_idx.is_empty():
+		seg_idx = build_segment_index(polys)
+	# Widest travel half-width on the map: a single shared-index query per
+	# slot with this reach finds every road whose lanes could cover it.
+	var max_reach := 0.0
+	for pd0 in polys:
+		max_reach = maxf(max_reach, float((pd0 as Dictionary)["width"]) * 0.5)
 	var jpos := PackedVector2Array()
 	var jside := PackedFloat32Array()
 	for j in junctions:
@@ -2318,6 +3005,34 @@ static func build_parking_spots(polys: Array, junctions: Array,
 								float(zd.get("width", 360.0)) * 0.5) \
 							+ 1200.0 * MAP_SCALE
 						if pos.distance_squared_to(zd["pos"]) < zr * zr:
+							ok = false
+							break
+				# Hairpin / neighbour-asphalt guard: the bay offset is measured
+				# from the slot's own centreline station, but the rendered
+				# asphalt and the AI lanes are the WHOLE corridor. On a tight
+				# hairpin another leg of the SAME road can loop back within a
+				# few hundred px, so the bay centre lands in that leg's travel
+				# lanes; likewise a conforming bay can sit inside ANOTHER
+				# road's carriageway (the junction discs above only clear
+				# crossings, never a neighbour's straight lanes). The slot's
+				# own station is exactly `offset` (> drive_half) away, so any
+				# same-road centreline within `drive_half` must be a different
+				# leg, and any same-grade road whose travel half-width covers
+				# the slot means a car standing in live lanes. One
+				# shared-index query per slot keeps this at nearby segments
+				# instead of a per-road segment walk (see _project_roads_at).
+				if ok:
+					var drive_half := width * 0.5 - lane
+					for e in _project_roads_at(pos, polys, seg_idx, max_reach):
+						var rj := int(e["idx"])
+						var qd: Dictionary = polys[rj]
+						if int(qd.get("layer", 0)) != int(pd.get("layer", 0)):
+							continue
+						var qhalf := drive_half if rj == ri \
+							else float(qd["width"]) * 0.5 \
+								- float(qd.get("parking", 0.0))
+						if qhalf > 0.0 \
+								and float(e["d2"]) < qhalf * qhalf:
 							ok = false
 							break
 				if ok:
@@ -2689,7 +3404,8 @@ func steal_parked_car(spot_index: int) -> Dictionary:
 ## function and AI swerve limits read the same footprint, so the visible
 ## island and the drive band never drift.
 static func get_median_runs(polys: Array, junctions: Array,
-		zebras: Array = [], seg_idx: Dictionary = {}) -> Array:
+		zebras: Array = [], seg_idx: Dictionary = {},
+		merges: Array = []) -> Array:
 	var out: Array = []
 	if polys.is_empty():
 		return out
@@ -2763,7 +3479,7 @@ static func get_median_runs(polys: Array, junctions: Array,
 		var pd: Dictionary = polys[i]
 		if String(pd.get("divider", "none")) != "median":
 			continue
-		if float(pd["width"]) < w + MEDIAN_SLOPE_RUN * 2.0 + 400.0 * MAP_SCALE:
+		if not median_island_qualifies(float(pd["width"])):
 			continue # too narrow: island + skirt would eat the lanes
 		var ilayer := int(pd.get("layer", 0))
 		var cpath: PackedVector2Array = pd.get("cpath", PackedVector2Array())
@@ -2779,23 +3495,26 @@ static func get_median_runs(polys: Array, junctions: Array,
 			pd["cpath"] = cpath # shared with City3D's ribbon/strip pass
 		for run in _median_runs(cpath, _median_blocks(cpath, i, polys,
 				nose_len, island_half, junctions, jrects,
-				jgrid, rctx, zctx, ilayer)):
+				jgrid, rctx, zctx, ilayer, merges)):
 			out.append({"pts": run, "layer": ilayer})
 	return out
 
 
 ## Blocked centerline intervals for one median path: [Vector2(a, b)] in
-## cumulative-s pixels, merged and sorted. Two rules, merged:
+## cumulative-s pixels, merged into sorted runs. Four rules, merged:
 ## Junction discs grown by the nose length (nose tips clear the crossing
 ## asphalt by MEDIAN_END_SETBACK), and crossing-road corridors (asphalt
 ## + that road's sidewalk fringe on the junction side, grown by nose +
 ## margin so tips clear the corridor edge too). Corridor radii divide by
 ## sin(crossing angle) so oblique crossings gap their true footprint;
-## near-parallel roads are siblings, never crossings.
+## near-parallel roads are siblings, never crossings. Slip-road merge
+## mouths (see the merge rule below) gap like crossing corridors with the
+## JOINING road's half-width stretched by 1/sin(merge angle). Zebra paint
+## spans split the centerline for their along-depth plus nose clearance.
 static func _median_blocks(cpath: PackedVector2Array, road_idx: int, polys: Array,
 		nose_len: float, island_half: float, junctions: Array, jrects: Array,
 		jgrid: Dictionary, rctx: Dictionary, zctx: Dictionary,
-		road_layer: int = 0) -> Array:
+		road_layer: int = 0, merges: Array = []) -> Array:
 	var blocks: Array = []
 	if cpath.size() < 2:
 		return blocks
@@ -2851,6 +3570,33 @@ static func _median_blocks(cpath: PackedVector2Array, road_idx: int, polys: Arra
 				+ MEDIAN_END_MARGIN) / sin_theta
 			blocks.append_array(_circle_path_blocks(cpath, cum, jp, r_b,
 				cidx))
+	# Merge rule: a slip road / on-ramp that ENDS in this avenue's
+	# pavement splits the island like a crossing corridor, with the
+	# joining asphalt half-width stretched by 1/sin(angle) so a shallow
+	# gore gaps its true footprint. Tangential joins never stamp a
+	# junction disc (see get_merge_points), so without this the island
+	# would run straight through the merge mouth as a concrete spike.
+	# No sibling-carriageway skip here on purpose: the corridor rule
+	# above skips near-parallel roads because they run alongside, but a
+	# merge is proven to TERMINATE at this avenue (get_merge_points
+	# only lists endpoints interior to the host), so it cannot be a
+	# carriageway running alongside.
+	for m in merges:
+		var md: Dictionary = m
+		if int(md.get("host", -1)) != road_idx:
+			continue
+		if int(md.get("layer", road_layer)) != road_layer:
+			continue
+		var mpos: Vector2 = md["pos"]
+		var mdir: Vector2 = md["dir"]
+		var mhit := _closest_on_polyline(mpos, cpath)
+		var t_ah: Vector2 = mhit[1]
+		var t_j: Vector2 = mdir if mdir.dot(t_ah) >= 0.0 else -mdir
+		var sin_theta := maxf(absf(t_ah.cross(t_j)), MERGE_MIN_SIN)
+		var r_m := (float(md.get("join_half", island_half)) + nose_len \
+			+ MEDIAN_END_MARGIN) / sin_theta
+		blocks.append_array(_circle_path_blocks(cpath, cum, mpos, r_m,
+			cidx))
 	# Zebra rule: any crossing whose paint span covers the island
 	# footprint splits the centerline (see _zebra_path_blocks). The
 	# grid prefilter keeps each avenue to nearby paint only.
@@ -3355,6 +4101,161 @@ func remove_floor_at(p: Vector2) -> bool:
 	return true
 
 
+# ------------------------------------------------------ freeform surfaces
+
+func add_pavement(points: Array, material: String = "asphalt",
+		tint: String = "", layer: int = 0) -> int:
+	var poly := clean_surface_polygon(points, PAVEMENT_MIN_AREA)
+	if poly.is_empty():
+		return -1
+	if not material in PAVEMENT_MATERIALS:
+		material = "asphalt"
+	if tint != "" and not Color.html_is_valid(tint):
+		tint = ""
+	pavements.append({"points": _poly_to_points(poly),
+		"material": material, "tint": tint, "layer": clampi(layer, -5, 5)})
+	_notify_changed()
+	return pavements.size() - 1
+
+
+func add_island(points: Array, surface: String = "concrete",
+		color: String = "", height: float = ISLAND_HEIGHT_DEFAULT,
+		curb: String = "vertical", solid: bool = false) -> int:
+	var poly := clean_surface_polygon(points, ISLAND_MIN_AREA)
+	if poly.is_empty():
+		return -1
+	if not surface in ISLAND_SURFACES:
+		surface = "concrete"
+	if color != "" and not Color.html_is_valid(color):
+		color = ""
+	if not curb in ISLAND_CURBS:
+		curb = "vertical"
+	islands.append({"points": _poly_to_points(poly), "surface": surface,
+		"color": color,
+		"height": clampf(height, ISLAND_HEIGHT_MIN, ISLAND_HEIGHT_MAX),
+		"curb": curb, "solid": solid})
+	_notify_changed()
+	return islands.size() - 1
+
+
+func pavement_at(p: Vector2) -> int:
+	for i in range(pavements.size() - 1, -1, -1):
+		var d: Dictionary = pavements[i]
+		var poly := surface_poly(d)
+		if point_in_surface(p, poly):
+			return i
+	return -1
+
+
+func island_at(p: Vector2) -> int:
+	for i in range(islands.size() - 1, -1, -1):
+		var d: Dictionary = islands[i]
+		var poly := surface_poly(d)
+		if point_in_surface(p, poly):
+			return i
+	return -1
+
+
+func remove_pavement_at(p: Vector2) -> bool:
+	var i := pavement_at(p)
+	if i < 0:
+		return false
+	pavements.remove_at(i)
+	_notify_changed()
+	return true
+
+
+func remove_island_at(p: Vector2) -> bool:
+	var i := island_at(p)
+	if i < 0:
+		return false
+	islands.remove_at(i)
+	_notify_changed()
+	return true
+
+
+func set_pavement_material(idx: int, material: String) -> bool:
+	if idx < 0 or idx >= pavements.size() or not material in PAVEMENT_MATERIALS:
+		return false
+	(pavements[idx] as Dictionary)["material"] = material
+	_notify_changed()
+	return true
+
+
+func set_pavement_tint(idx: int, hex: String) -> bool:
+	if idx < 0 or idx >= pavements.size():
+		return false
+	(pavements[idx] as Dictionary)["tint"] = \
+		hex if hex == "" or Color.html_is_valid(hex) else ""
+	_notify_changed()
+	return true
+
+
+func set_island_surface(idx: int, surface: String) -> bool:
+	if idx < 0 or idx >= islands.size() or not surface in ISLAND_SURFACES:
+		return false
+	(islands[idx] as Dictionary)["surface"] = surface
+	_notify_changed()
+	return true
+
+
+func set_island_color(idx: int, hex: String) -> bool:
+	if idx < 0 or idx >= islands.size():
+		return false
+	(islands[idx] as Dictionary)["color"] = \
+		hex if hex == "" or Color.html_is_valid(hex) else ""
+	_notify_changed()
+	return true
+
+
+func set_island_height(idx: int, height: float) -> bool:
+	if idx < 0 or idx >= islands.size():
+		return false
+	(islands[idx] as Dictionary)["height"] = clampf(height,
+		ISLAND_HEIGHT_MIN, ISLAND_HEIGHT_MAX)
+	_notify_changed()
+	return true
+
+
+func set_island_curb(idx: int, curb: String) -> bool:
+	if idx < 0 or idx >= islands.size() or not curb in ISLAND_CURBS:
+		return false
+	(islands[idx] as Dictionary)["curb"] = curb
+	_notify_changed()
+	return true
+
+
+func set_island_solid(idx: int, on: bool) -> bool:
+	# Stored only in Phase 1; collision arrives in Phase 4.
+	if idx < 0 or idx >= islands.size():
+		return false
+	(islands[idx] as Dictionary)["solid"] = on
+	_notify_changed()
+	return true
+
+
+func get_pavements() -> Array:
+	return pavements
+
+
+func get_islands() -> Array:
+	return islands
+
+
+## AABB+polygon maskers for the pavement overlap masks. Rebuilt only when
+## the pavement list changes; island edits never invalidate road paint.
+func get_pavement_maskers() -> Array:
+	var sig := hash(pavements)
+	if sig != _surface_mask_sig:
+		_surface_mask_sig = sig
+		_surface_maskers.clear()
+		for d in pavements:
+			var poly := surface_poly(d as Dictionary)
+			_surface_maskers.append({"points": poly,
+				"bounds": surface_bounds(poly)})
+	return _surface_maskers
+
+
 func add_prop(center: Vector2, prop_id: String = "palmtree", rot_deg: float = 0.0, hscale: float = 1.0) -> int:
 	if not prop_defs.has(prop_id):
 		prop_id = "palmtree"
@@ -3567,6 +4468,34 @@ func knock_prop_over(node: Node, velocity: Vector2) -> bool:
 	return true
 
 
+## Blast knock-down (dynamite.gd _apply_damage): every knockable prop within
+## `radius` of `origin` topples away from the epicenter through the same
+## knock_over path a fast car uses (2D footprint retired, fallen art swapped by
+## City3D). Palms / avenue lamps have no fallen version and stay solid, exactly
+## as they do against cars. Returns how many props were newly knocked down.
+func knock_props_in_radius(origin: Vector2, radius: float) -> int:
+	var count := 0
+	for i in range(props.size()):
+		var d: Dictionary = props[i]
+		if not PropScript.KNOCKABLE_IDS.has(String(d.get("id", ""))):
+			continue
+		if bool(d.get("fallen", false)):
+			continue
+		var pos: Vector2 = d["pos"]
+		if origin.distance_to(pos) > radius:
+			continue
+		var away := pos - origin
+		if away.length_squared() < 0.001:
+			away = Vector2.RIGHT
+		else:
+			away = away.normalized()
+		var n: Node = _prop_nodes[i]
+		if is_instance_valid(n) and n.has_method("knock_over") \
+				and bool(n.call("knock_over", away)):
+			count += 1
+	return count
+
+
 func remove_prop_at(p: Vector2) -> bool:
 	var i := prop_at(p)
 	if i < 0:
@@ -3581,13 +4510,18 @@ func remove_prop_at(p: Vector2) -> bool:
 
 
 func erase_at(p: Vector2) -> String:
-	# Eraser priority: prop -> building -> floor -> crosswalk -> road.
+	# Eraser priority: prop -> island -> building -> floor -> pavement ->
+	# crosswalk -> road. Phase 2 inserts paint before prop.
 	if remove_prop_at(p):
 		return "prop"
+	if remove_island_at(p):
+		return "island"
 	if remove_building_at(p):
 		return "building"
 	if remove_floor_at(p):
 		return "floor"
+	if remove_pavement_at(p):
+		return "pavement"
 	if remove_crosswalk_at(p):
 		return "crosswalk"
 	if remove_road_at(p):
@@ -3611,6 +4545,8 @@ func _free_all_nodes() -> void:
 	_road_hit_cache = []
 	_road_hit_sig = -1
 	_road_sig = 0
+	_surface_mask_sig = -1
+	_surface_maskers.clear()
 
 
 func _notify_changed() -> void:
@@ -3706,10 +4642,48 @@ func to_dict() -> Dictionary:
 				fparr.append([fv.x, fv.y])
 			fe["points"] = fparr
 		fl.append(fe)
-	return {"version": 8, "roads": rd, "buildings": b, "props": pr,
+	var pv: Array = []
+	for d in pavements:
+		var dd: Dictionary = d
+		var parr: Array = []
+		for q in (dd["points"] as Array):
+			var pv2: Vector2 = q
+			parr.append([pv2.x, pv2.y])
+		var pe := {"points": parr,
+			"material": String(dd.get("material", "asphalt"))}
+		var tint := String(dd.get("tint", ""))
+		if tint != "":
+			pe["tint"] = tint
+		var pl := int(dd.get("layer", 0))
+		if pl != 0:
+			pe["layer"] = pl
+		pv.append(pe)
+	var isl: Array = []
+	for d in islands:
+		var id: Dictionary = d
+		var iparr: Array = []
+		for q in (id["points"] as Array):
+			var iv: Vector2 = q
+			iparr.append([iv.x, iv.y])
+		var ie := {"points": iparr,
+			"surface": String(id.get("surface", "concrete")),
+			"height": float(id.get("height", ISLAND_HEIGHT_DEFAULT)),
+			"curb": String(id.get("curb", "vertical"))}
+		var ic := String(id.get("color", ""))
+		if ic != "":
+			ie["color"] = ic
+		if bool(id.get("solid", false)):
+			ie["solid"] = true
+		isl.append(ie)
+	var out := {"version": 9, "roads": rd, "buildings": b, "props": pr,
 		"crosswalks": cw, "floors": fl,
 		"_meta": {"source": "user save",
 			"map_version": DEFAULT_MAP_VERSION}}
+	if not pv.is_empty():
+		out["pavements"] = pv
+	if not isl.is_empty():
+		out["islands"] = isl
+	return out
 
 
 func save_map(path: String = SAVE_PATH) -> bool:
@@ -3743,6 +4717,10 @@ func from_dict(d: Dictionary) -> bool:
 	props.clear()
 	roads.clear()
 	crosswalks.clear()
+	pavements.clear()
+	islands.clear()
+	_surface_mask_sig = -1
+	_surface_maskers.clear()
 	if d.has("roads"):
 		for r in (d.get("roads", []) as Array):
 			if typeof(r) != TYPE_DICTIONARY:
@@ -3865,6 +4843,46 @@ func from_dict(d: Dictionary) -> bool:
 		if fcolor != "":
 			frd["color"] = fcolor
 		floors.append(frd)
+	# v9 freeform pavement / island surfaces. Old saves have no keys and load
+	# with empty arrays; no warning is emitted for a missing key.
+	for pv in (d.get("pavements", []) as Array):
+		if typeof(pv) != TYPE_DICTIONARY:
+			continue
+		var praw: Array = (pv as Dictionary).get("points", [])
+		var ppoly := clean_surface_polygon(praw, PAVEMENT_MIN_AREA)
+		if ppoly.is_empty():
+			continue
+		var pmat := String((pv as Dictionary).get("material", "asphalt"))
+		if not pmat in PAVEMENT_MATERIALS:
+			pmat = "asphalt"
+		var ptint := String((pv as Dictionary).get("tint", ""))
+		if ptint != "" and not Color.html_is_valid(ptint):
+			ptint = ""
+		pavements.append({"points": _poly_to_points(ppoly),
+			"material": pmat, "tint": ptint,
+			"layer": clampi(int((pv as Dictionary).get("layer", 0)), -5, 5)})
+	for isd in (d.get("islands", []) as Array):
+		if typeof(isd) != TYPE_DICTIONARY:
+			continue
+		var iraw: Array = (isd as Dictionary).get("points", [])
+		var ipoly := clean_surface_polygon(iraw, ISLAND_MIN_AREA)
+		if ipoly.is_empty():
+			continue
+		var isurf := String((isd as Dictionary).get("surface", "concrete"))
+		if not isurf in ISLAND_SURFACES:
+			isurf = "concrete"
+		var icolor := String((isd as Dictionary).get("color", ""))
+		if icolor != "" and not Color.html_is_valid(icolor):
+			icolor = ""
+		var icurb := String((isd as Dictionary).get("curb", "vertical"))
+		if not icurb in ISLAND_CURBS:
+			icurb = "vertical"
+		islands.append({"points": _poly_to_points(ipoly),
+			"surface": isurf, "color": icolor,
+			"height": clampf(float((isd as Dictionary).get("height",
+				ISLAND_HEIGHT_DEFAULT)), ISLAND_HEIGHT_MIN, ISLAND_HEIGHT_MAX),
+			"curb": icurb,
+			"solid": bool((isd as Dictionary).get("solid", false))})
 	for b in (d.get("buildings", []) as Array):
 		var pos: Array = b.get("pos", [0, 0])
 		var size: Array = b.get("size", [1200, 1200])

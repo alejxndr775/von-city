@@ -7,6 +7,27 @@
 Godot_v4.7.2-stable_win64.exe
 assets/vehicles/opencode-desktop-win-x64.exe
 
+# Export / build output (regenerable)
+/build/
+*.idsig
+
+# One-off analysis scratch and build-process notes
+/swarm/
+/eyesore_audit/agent_*/
+/maps/
+/probe_*.py
+/check_player.txt
+/palm_tree_render.png*
+/carjack_showcase.gif
+/_aim_probe.*
+/_shadow_probe.*
+/assets/actors/*.zip
+
+# Scratch slice-list duplicates (canonical copies live in assets/objects/)
+/palmtree.txt
+/avenuelamp.txt
+/streetlight.txt
+
 # Exported web build (regenerable, 100MB+)
 von-city.html
 von-city.js
@@ -19,3 +40,31 @@ von-city.audio.position.worklet.js
 __pycache__/
 *.pyc
 *.pyo
+
+# Map backups (scale_map.py and generator/audit fix passes)
+*.bak
+
+# Generated test/benchmark artifacts (screenshots, comparison output, caches)
+_probe_*.png
+shot_*.png
+_var_*.png
+crack_*.png
+asphalt_verify_*.png
+shadow_zoom*.png
+grass_after*.png
+_title_settings.png*
+tour_shots/
+tour_before/
+road_shots/
+road_shots_before/
+road_shots_after/
+detroit_downtown_tiles/
+eyesore_audit/**/*.png
+eyesore_audit/**/*.import
+eyesore_audit/**/*.json
+eyesore_audit/**/*.txt
+eyesore_audit/**/*.log
+
+# Stray media captured during testing
+assets/*.3gp
+assets/*.mp4

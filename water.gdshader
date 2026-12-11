@@ -38,6 +38,12 @@ uniform float cloud_scale = 0.55;
 uniform float reflection_strength = 0.65;
 uniform vec2 wind_direction = vec2(1.0, 0.35);
 
+// Procedural detail budget (quality.gd `shader_detail`): 2 = full 5-octave
+// FBM cloud field + 3-octave ripple normal per pixel, 1/0 = single-octave
+// value noise. The ocean fills the frame at the coast, and its cloud FBM is
+// the most expensive single shader in the project.
+uniform int detail_level = 2;
+
 void vertex() {
 	vec2 wxz = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xz;
 	world_xz = wxz;
@@ -118,13 +124,23 @@ void fragment() {
 	grad *= swell;
 
 	// --- fine ripple detail: two scrolling noises, small but visible ---
+	// Full: 7 fbm3 evaluations (21 octaves). Mid/low: one value-noise sample
+	// per axis, which keeps the swell normal alive at a fraction of the cost.
 	float e = 18.0;
 	vec2 q1 = w * 0.012 + wind * 0.012 + vec2(3.1, 7.7);
 	vec2 q2 = w * 0.031 - wind * 0.021 + vec2(9.2, 1.7);
-	float n0 = fbm3(q1) * 0.65 + fbm3(q2) * 0.35;
-	float nx = fbm3(q1 + vec2(e * 0.012, 0.0)) * 0.65 + fbm3(q2 + vec2(e * 0.031, 0.0)) * 0.35 - n0;
-	float nz = fbm3(q1 + vec2(0.0, e * 0.012)) * 0.65 + fbm3(q2 + vec2(0.0, e * 0.031)) * 0.35 - n0;
-	grad += vec2(nx, nz) * (3.2 / max(e, 1.0)) * 6.0;
+	float n0 = detail_level >= 2
+		? fbm3(q1) * 0.65 + fbm3(q2) * 0.35
+		: vnoise(q1) * 0.65 + vnoise(q2) * 0.35;
+	if (detail_level >= 2) {
+		float nx = fbm3(q1 + vec2(e * 0.012, 0.0)) * 0.65 + fbm3(q2 + vec2(e * 0.031, 0.0)) * 0.35 - n0;
+		float nz = fbm3(q1 + vec2(0.0, e * 0.012)) * 0.65 + fbm3(q2 + vec2(0.0, e * 0.031)) * 0.35 - n0;
+		grad += vec2(nx, nz) * (3.2 / max(e, 1.0)) * 6.0;
+	} else {
+		float nx = vnoise(q1 + vec2(e * 0.012, 0.0)) - n0;
+		float nz = vnoise(q1 + vec2(0.0, e * 0.012)) - n0;
+		grad += vec2(nx, nz) * (3.2 / max(e, 1.0)) * 6.0;
+	}
 
 	vec3 Nw = normalize(vec3(-grad.x, 1.0, -grad.y));
 	vec3 world_pos = (INV_VIEW_MATRIX * vec4(VERTEX, 1.0)).xyz;
@@ -132,7 +148,9 @@ void fragment() {
 	float ndv = max(dot(Nw, Vw), 0.0);
 
 	// --- water body: depth-ish gradient from swell + large patchiness ---
-	float patch = fbm(w * 0.0006 + vec2(5.2, 1.7));
+	float patch = detail_level >= 2 ? fbm(w * 0.0006 + vec2(5.2, 1.7))
+		: vnoise(w * 0.0006 + vec2(5.2, 1.7));
+
 	float body_mix = clamp(0.5 + wave_h * 0.55 + (patch - 0.5) * 0.7, 0.0, 1.0);
 	vec3 body = mix(deep_color, shallow_color, body_mix);
 
@@ -151,9 +169,14 @@ void fragment() {
 		+ (R.xz / max(R.y, 0.35)) * 0.55 * cloud_scale
 		+ wdir * TIME * 0.008
 		+ Nw.xz * 0.35;
-	float cl = fbm(sky_uv * 3.0 + fbm(sky_uv * 6.7) * 0.8);
+	float cl = detail_level >= 2
+		? fbm(sky_uv * 3.0 + fbm(sky_uv * 6.7) * 0.8)
+		: vnoise(sky_uv * 3.0);
 	float clouds = smoothstep(1.0 - cloud_coverage - 0.28, 1.0 - cloud_coverage + 0.28, cl);
-	float cloud_shade = fbm(sky_uv * 5.0 - wdir * TIME * 0.012);
+	float cloud_shade = detail_level >= 2
+		? fbm(sky_uv * 5.0 - wdir * TIME * 0.012)
+		: vnoise(sky_uv * 5.0 - wdir * TIME * 0.012);
+
 	vec3 cloud_col = mix(cloud_shadow, cloud_color, smoothstep(0.25, 0.85, cloud_shade * 0.6 + clouds * 0.55));
 	// Silver lining toward the sun.
 	cloud_col += sun_color * pow(sun_d, 8.0) * 0.35 * clouds;
@@ -165,7 +188,9 @@ void fragment() {
 	vec3 col = mix(body, sky, fres);
 
 	// --- whitecaps on crests + sun glitter ---
-	float streak = fbm3(vec2(dot(w, normalize(vec2(0.8, 0.6))) * 0.008 - TIME * 0.35, dot(w, normalize(vec2(-0.6, 0.8))) * 0.002));
+	float streak = detail_level >= 2
+		? fbm3(vec2(dot(w, normalize(vec2(0.8, 0.6))) * 0.008 - TIME * 0.35, dot(w, normalize(vec2(-0.6, 0.8))) * 0.002))
+		: vnoise(vec2(dot(w, normalize(vec2(0.8, 0.6))) * 0.008 - TIME * 0.35, dot(w, normalize(vec2(-0.6, 0.8))) * 0.002));
 	float caps = smoothstep(0.55, 0.95, wave_h * 0.5 + 0.5 + (streak - 0.5) * 0.55);
 	col = mix(col, foam_color, caps * 0.55);
 	float glitter = pow(sun_d, 900.0) * 2.2 + pow(sun_d, 90.0) * 0.30;

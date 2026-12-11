@@ -32,6 +32,20 @@ var foot: Vector2 = Vector2.ZERO
 var slices: Array = []
 
 var _collision: CollisionShape2D
+## Prop types a fast car can flatten. Streetlights, utility poles and the upright
+## panel signs share the same knock-over path (see car.gd _try_knock_prop); palms
+## / lamps stay solid. Keep in sync with city.gd PROP_TYPES and the city_3d.gd
+## fallen-prop branches.
+const KNOCKABLE_IDS: Array = [
+	"streetlight",
+	"utilitypole",
+	"stopsign", "yieldsign", "speed25", "speed35",
+	"onewaysign", "donotenter", "keepright",
+]
+## Set once a knockable prop has been flattened by a fast car. The visible
+## part is replaced by City3D's fallen version and the 2D footprint is retired
+## so the wreck no longer blocks traffic. Persisted through City.to_dict().
+var knocked: bool = false
 
 
 func _ready() -> void:
@@ -86,3 +100,43 @@ func _rebuild() -> void:
 		_collision.shape = circle
 		rotation = 0.0
 	_collision.position = Vector2.ZERO
+	_collision.disabled = knocked
+
+
+## Streetlights, utility poles and sign panels are the props a fast car can
+## flatten (see car.gd _try_knock_prop). Everything else stays a solid little
+## post. Already-down props still answer true so a second car in the same
+## physics flush drives through the one-frame-deferred collision retire.
+func can_knock_over() -> bool:
+	return KNOCKABLE_IDS.has(object_id)
+
+
+## Collapse this prop. The car only calls this above its own speed gate, so a
+## slow nudge still behaves like an ordinary wall. Returns true once the prop
+## is down (or was already), which tells the caller it may keep rolling.
+func knock_over(velocity: Vector2) -> bool:
+	if not KNOCKABLE_IDS.has(object_id):
+		return false
+	if knocked:
+		return true
+	knocked = true
+	_set_collision_disabled(true)
+	var city := get_parent()
+	if city != null and city.has_method("knock_prop_over"):
+		city.call("knock_prop_over", self, velocity)
+	return true
+
+
+## Restore/disable the footprint without going through a rebuild (used when a
+## fallen prop is loaded from a save).
+func set_knocked(value: bool) -> void:
+	knocked = value
+	_set_collision_disabled(knocked)
+
+
+func _set_collision_disabled(value: bool) -> void:
+	if _collision == null:
+		return
+	# The car is still inside the physics flush that reported this contact;
+	# defer the shape change so the server is not mutated mid-query.
+	_collision.set_deferred("disabled", value)

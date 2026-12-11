@@ -15,6 +15,9 @@ varying vec2 world_xz;
 // Base lawn color (matches grass.gdshader).
 uniform vec3 grass_base = vec3(0.25, 0.46, 0.22);
 
+// Worn/straw tint for the sparse dry patches (matches grass.gdshader).
+uniform vec3 grass_dry = vec3(0.45, 0.42, 0.26);
+
 // Beach colors (match sand.gdshader).
 uniform vec3 sand_base = vec3(0.76, 0.70, 0.50);
 uniform vec3 sand_dark = vec3(0.55, 0.48, 0.34);
@@ -63,8 +66,15 @@ void fragment() {
 	float g_speck_b = vnoise(w * 0.22 + vec2(2.9, 14.1));
 	float g_bright = smoothstep(0.72, 0.92, g_speck_a * 0.6 + g_micro * 0.4);
 	float g_dark = smoothstep(0.28, 0.08, g_speck_b * 0.6 + g_micro * 0.4);
-	grass_col = mix(grass_col, grass_base * 1.25, g_bright * 0.35);
+	grass_col = mix(grass_col, grass_base * 1.25, g_bright * 0.30);
 	grass_col = mix(grass_col, grass_base * 0.70, g_dark * 0.35);
+
+	float g_dry_low = vnoise(w * 0.035 + vec2(4.1, 17.3));
+	float g_dry_fine = vnoise(w * 0.13 + vec2(13.7, 3.9));
+	float g_dry = smoothstep(0.60, 0.82, g_dry_low * 0.62 + g_dry_fine * 0.38);
+	float g_pale = smoothstep(0.54, 0.86, vnoise(w * 0.016 + vec2(9.3, 1.1)));
+	grass_col = mix(grass_col, grass_dry, g_dry * 0.50);
+	grass_col = mix(grass_col, grass_dry * 0.92, g_pale * 0.16);
 
 	vec2 g_band_d = vec2(0.974, 0.225); // ~13 deg
 	vec2 g_band_p = vec2(dot(w, g_band_d), dot(w, vec2(-g_band_d.y, g_band_d.x)));
@@ -76,7 +86,7 @@ void fragment() {
 	grass_col *= 1.0 + (g_blades - 0.5) * 0.05;
 
 	float g_luma = dot(grass_col, vec3(0.2126, 0.7152, 0.0722));
-	grass_col = mix(vec3(g_luma), grass_col, 1.1);
+	grass_col = mix(vec3(g_luma), grass_col, 0.82);
 
 	// ---- sand side (verbatim from sand.gdshader) ----
 	float s_patch = vnoise(w * 0.0016 + vec2(5.2, 1.7));

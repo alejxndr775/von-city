@@ -1,0 +1,33 @@
+<svg version="1.1" xmlns="http://www.w3.org/2000/svg" width="120" height="120" viewBox="0 0 120 120">
+  <defs>
+    <linearGradient id="blade" x1="0" y1="18" x2="0" y2="104" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#55961f"/>
+      <stop offset="0.5" stop-color="#3f7d18"/>
+      <stop offset="1" stop-color="#0a3513"/>
+    </linearGradient>
+    <linearGradient id="bladeBack" x1="0" y1="24" x2="0" y2="100" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#4a8c23"/>
+      <stop offset="1" stop-color="#0a2d11"/>
+    </linearGradient>
+  </defs>
+  <g transform="translate(60,76)">
+    <g fill="url(#bladeBack)">
+      <path transform="rotate(-62)" d="M-2,0 C-7,-12 -9,-25 -2,-42 C7,-25 7,-12 3,0 Z"/>
+      <path transform="rotate(-38)" d="M-2,0 C-7,-14 -8,-29 -1,-48 C8,-29 7,-14 3,0 Z"/>
+      <path transform="rotate(38)" d="M-2,0 C-7,-14 -8,-29 -1,-48 C8,-29 7,-14 3,0 Z"/>
+      <path transform="rotate(62)" d="M-2,0 C-7,-12 -9,-25 -2,-42 C7,-25 7,-12 3,0 Z"/>
+    </g>
+    <g fill="url(#blade)">
+      <path transform="rotate(-78)" d="M-2,0 C-6,-10 -8,-21 -2,-34 C6,-21 6,-10 3,0 Z"/>
+      <path transform="rotate(-54)" d="M-2,0 C-7,-13 -9,-27 -1,-44 C8,-27 7,-13 3,0 Z"/>
+      <path transform="rotate(-30)" d="M-2,0 C-7,-15 -8,-32 0,-50 C9,-32 8,-15 3,0 Z"/>
+      <path transform="rotate(-12)" d="M-2,0 C-6,-16 -7,-34 0,-52 C8,-34 8,-16 3,0 Z"/>
+      <path transform="rotate(0)" d="M-2,0 C-6,-17 -6,-36 0,-56 C7,-36 7,-17 3,0 Z"/>
+      <path transform="rotate(12)" d="M-2,0 C-6,-16 -7,-34 0,-52 C8,-34 8,-16 3,0 Z"/>
+      <path transform="rotate(30)" d="M-2,0 C-7,-15 -8,-32 0,-50 C9,-32 8,-15 3,0 Z"/>
+      <path transform="rotate(54)" d="M-2,0 C-7,-13 -9,-27 -1,-44 C8,-27 7,-13 3,0 Z"/>
+      <path transform="rotate(78)" d="M-2,0 C-6,-10 -8,-21 -2,-34 C6,-21 6,-10 3,0 Z"/>
+    </g>
+    <ellipse cx="0" cy="2" rx="13" ry="6" fill="#0b2d0d"/>
+  </g>
+</svg>

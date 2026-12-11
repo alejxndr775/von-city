@@ -1,0 +1,6 @@
+[gd_scene format=3 uid="uid://1ahxhxs7486o"]
+
+[ext_resource type="Script" path="res://road_tour.gd" id="1"]
+
+[node name="RoadTour" type="Node"]
+script = ExtResource("1")

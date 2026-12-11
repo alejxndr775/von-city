@@ -7,7 +7,9 @@ extends Node2D
 ##               (straight joints, squares) instead of smooth curves
 ##               (circles); mix both in one road. X toggles the nearest
 ##               existing control point, C converts the whole nearest
-##               road, Shift-click a point also toggles it.
+##               road, Shift-click a point also toggles it. Hold Z to lock
+##               the next segment to one axis (horizontal or vertical)
+##               from the previous point; the dominant cursor axis wins.
 ##   2 Building- LMB-drag a footprint (or click for the preset size).
 ##               "Polygon outline" shape: LMB-click vertices, click the
 ##               first point / double-click / Enter to close (Esc cancels,
@@ -20,17 +22,33 @@ extends Node2D
 ##               sidewalk under buildings.
 ##   4 Prop    - LMB-click to plant (palette below). R / Shift+R
 ##               rotates the pending yaw; hovering a prop rotates it too.
-##   5 Eraser  - LMB-click/drag to delete prop -> building -> floor -> road.
+##   5 Eraser  - LMB-click/drag to delete prop -> island -> building ->
+##               floor -> pavement -> crosswalk -> road.
+##   6 Pavement - LMB-drag a flat asphalt/concrete/brick/grass/gravel lot
+##               (or click for the preset). Polygon outline shape click-draws
+##               vertices like floors.
+##   7 Island  - LMB-drag a raised walkable island (or click preset). Polygon
+##               shape; surface / colour / height / curb controls below.
 ##   RMB cancels a drag / quick-erases. MMB-drag or WASD/arrows pan,
 ##   wheel zooms (out to the whole island), F fits the map on screen.
 ##   F5 saves, F9 loads. G toggles grid snap.
 ## Layouts persist to user://von_city_map.json and auto-load on boot.
 
-enum Tool { ROAD, BUILDING, FLOOR, PROP, ERASER }
+enum Tool { ROAD, BUILDING, FLOOR, PROP, ERASER, PAVEMENT, ISLAND }
 
-const SNAP_STEP := 160.0
-const MIN_DRAG := 60.0
-const MIN_ZOOM := 0.00125 # 4x ground upscale: far enough out to fit the 4x island on screen (was 0.005)
+# Shared layout constants (road shoulder, sidewalk math) with city.gd.
+const CityLayout = preload("res://city.gd")
+
+const SNAP_STEP := 160.0 * CityLayout.MAP_SCALE
+const MIN_DRAG := 60.0 * CityLayout.MAP_SCALE
+# Road-ghost geometry budget. The preview is redrawn every frame and Godot
+# ear-clips its translucent ribbon fills (O(n²) in the vertex count), so a
+# long Bezier drawn at the 60px build step produced thousands of samples and
+# stalled the editor. The preview stretches its step to stay under this cap;
+# the placed road is still sampled at full resolution by city.add_road().
+const ROAD_PREVIEW_STEP := 60.0 * CityLayout.MAP_SCALE
+const ROAD_PREVIEW_MAX_SAMPLES := 320
+const MIN_ZOOM := 0.000625 / CityLayout.MAP_SCALE # far enough out to fit the x8 (~576k px) island
 const MAX_ZOOM := 2.0
 
 const ROOF_NAMES := ["Concrete", "Brick", "BlueGray", "Sand", "Sage", "Random"]
@@ -47,26 +65,52 @@ var editing := false
 var tool: int = Tool.ROAD
 var snap_enabled := true
 
-var b_preset := Vector2(1400.0, 1400.0)
-var b_height := 250.0
+var b_preset := Vector2(1400.0, 1400.0) * CityLayout.MAP_SCALE
+var b_height := 250.0 * CityLayout.MAP_SCALE
 var b_color_idx := 0
 # Placeable concrete floor slabs (block sidewalks): rect drag or preset
 # click, corner radius rounds the pour (0 = sharp rect).
-var f_preset := Vector2(2400.0, 2400.0)
-var f_radius := 320.0
+var f_preset := Vector2(2400.0, 2400.0) * CityLayout.MAP_SCALE
+var f_radius := 320.0 * CityLayout.MAP_SCALE
 # Floor shape mode: 0 = drag a rect (legacy), 1 = click outline
 # vertices; double-click / Enter closes the polygon.
 var f_shape_idx := 0
 const F_SHAPE_NAMES := ["Rectangle", "Polygon outline"]
-const FLOOR_SIZE_MIN := 200.0
-const FLOOR_SIZE_MAX := 8000.0
-const FLOOR_RADIUS_MAX := 2000.0
+const FLOOR_SIZE_MIN := 200.0 * CityLayout.MAP_SCALE
+const FLOOR_SIZE_MAX := 8000.0 * CityLayout.MAP_SCALE
+const FLOOR_RADIUS_MAX := 2000.0 * CityLayout.MAP_SCALE
 # Building shape mode: 0 = drag a rect (legacy), 1 = click outline
 # vertices; double-click / Enter closes the polygon.
 var b_shape_idx := 0
 const B_SHAPE_NAMES := ["Rectangle", "Polygon outline"]
-var road_width := 1000.0
+
+# Freeform pavement / island tools (Phase 1 road overhaul).
+const SURFACE_SHAPE_NAMES := ["Rectangle", "Polygon"]
+var p_preset := Vector2(2400.0, 1800.0) * CityLayout.MAP_SCALE
+var p_shape_idx := 0
+var p_material_idx := 0
+var p_tint := ""
+var i_preset := Vector2(1600.0, 1200.0) * CityLayout.MAP_SCALE
+var i_shape_idx := 0
+var i_surface_idx := 0
+var i_color := "#a34a3f"
+var i_height := CityLayout.ISLAND_HEIGHT_DEFAULT
+var i_curb_idx := 0
+var _p_pts: Array = []
+var _p_last_click_msec := 0
+var _p_last_click_pos := Vector2.ZERO
+var _i_pts: Array = []
+var _i_last_click_msec := 0
+var _i_last_click_pos := Vector2.ZERO
+var _pavement_box: VBoxContainer
+var _island_box: VBoxContainer
+var _p_poly_row: HBoxContainer
+var _i_poly_row: HBoxContainer
+var _i_height_label: Label
+
+var road_width := 1500.0 * CityLayout.MAP_SCALE
 var road_sharp := false # when true, newly clicked road points are sharp corners
+var road_parking := false # curb parking bays; widens the road automatically
 
 # Road cosmetics (extended attributes, see city.gd): applied to new roads
 # and, via "Apply to hovered", to a placed road under the cursor.
@@ -74,11 +118,11 @@ var road_lanes := 2
 var road_center_idx := 1 # ROAD_CENTER_KEYS: double_yellow, dashed_white, none
 var road_median := false # divider == "median": raised center strip
 var road_sidewalk_idx := 1 # ROAD_SIDEWALK_KEYS: none, both, left, right
-var road_sidewalk_w := 420.0
+var road_sidewalk_w := 630.0 * CityLayout.MAP_SCALE
 # Crosswalk placement (armed mode inside the Road tab): LMB plants a
 # manual zebra snapped to the nearest road; R rotates the hovered one.
 var placing_crosswalk := false
-var crosswalk_len := 360.0
+var crosswalk_len := 360.0 * CityLayout.MAP_SCALE
 const ROAD_CENTER_NAMES := ["Double yellow", "Dashed white", "None"]
 const ROAD_CENTER_KEYS := ["double_yellow", "dashed_white", "none"]
 const ROAD_SIDEWALK_NAMES := ["None", "Both", "Left", "Right"]
@@ -87,7 +131,13 @@ const ROAD_SIDEWALK_KEYS := ["none", "both", "left", "right"]
 var prop_id := "palmtree"
 var prop_rot := 0.0 # yaw degrees for the next planted prop; R rotates
 var prop_hscale := 1.0 # height multiplier for the next planted palm; slider
-const PROP_IDS := ["palmtree", "avenuelamp", "stopsign"]
+const PROP_IDS := ["palmtree", "avenuelamp", "streetlight", "utilitypole",
+	"stopsign", "yieldsign", "speed25", "speed35", "onewaysign",
+	"donotenter", "keepright"]
+# Vertical-plane panel signs (rotated-rect overlay + collider). Keep in sync
+# with city.gd PROP_TYPES panel entries and city_3d.gd PANEL_SIGNS.
+const PANEL_PROP_IDS := ["stopsign", "yieldsign", "speed25", "speed35",
+	"onewaysign", "donotenter", "keepright"]
 const PROP_ROT_STEP := 15.0
 const PROP_HSCALE_MIN := 0.5
 const PROP_HSCALE_MAX := 2.5
@@ -112,6 +162,7 @@ var _f_last_click_pos := Vector2.ZERO
 var _last_click_msec := 0
 var _last_click_pos := Vector2.ZERO
 var _hover := Vector2.ZERO
+var _hover_valid := false # last world point under the cursor (not over the panel)
 var _panning := false
 var _pan_last := Vector2.ZERO
 var _status := ""
@@ -152,9 +203,13 @@ var _refreshing_editor := false
 const EDIT_SLICE_KEYS: Array = [
 	"pt-1", "pt-1a", "pt-2", "pt-3", "pt-4", "pt-5",
 	"st-1", "st-2", "st-3",
+	"sl-1", "sl-2", "sl-3",
+	"up-1", "up-2",
 	"stopFront", "stopBack",
 ]
 var _sharp_check: CheckButton
+var _parking_check: CheckButton
+var _road_width_label: Label
 var _lanes_slider: HSlider
 var _lanes_label: Label
 var _center_opt: OptionButton
@@ -226,22 +281,27 @@ func _build_ui() -> void:
 	title.add_theme_font_size_override("font_size", 18)
 	vb.add_child(title)
 
-	var row := HBoxContainer.new()
-	row.add_theme_constant_override("separation", 4)
-	vb.add_child(row)
+	# Seven tools no longer fit one 292 px row: two rows, but keep
+	# _tool_buttons in enum order so _set_tool's index check stays valid.
 	var group := ButtonGroup.new()
-	var defs: Array = [["Road", Tool.ROAD], ["Build", Tool.BUILDING],
-		["Floor", Tool.FLOOR], ["Prop", Tool.PROP], ["Erase", Tool.ERASER]]
-	for d in defs:
-		var b := Button.new()
-		b.text = String(d[0])
-		b.toggle_mode = true
-		b.button_group = group
-		b.focus_mode = Control.FOCUS_NONE
-		var t: int = d[1]
-		b.pressed.connect(_on_tool_button.bind(t))
-		row.add_child(b)
-		_tool_buttons.append(b)
+	for defs in [
+			[["Road", Tool.ROAD], ["Build", Tool.BUILDING],
+				["Floor", Tool.FLOOR], ["Prop", Tool.PROP]],
+			[["Erase", Tool.ERASER], ["Pave", Tool.PAVEMENT],
+				["Isle", Tool.ISLAND]]]:
+		var row := HBoxContainer.new()
+		row.add_theme_constant_override("separation", 4)
+		vb.add_child(row)
+		for d in defs:
+			var b := Button.new()
+			b.text = String(d[0])
+			b.toggle_mode = true
+			b.button_group = group
+			b.focus_mode = Control.FOCUS_NONE
+			var t: int = d[1]
+			b.pressed.connect(_on_tool_button.bind(t))
+			row.add_child(b)
+			_tool_buttons.append(b)
 	_tool_buttons[0].button_pressed = true
 
 	var snap := CheckButton.new()
@@ -254,9 +314,22 @@ func _build_ui() -> void:
 	_road_box = VBoxContainer.new()
 	_road_box.add_theme_constant_override("separation", 6)
 	vb.add_child(_road_box)
-	_road_box.add_child(_opt_label("Road width"))
-	_road_width_slider = _slider(_road_box, 200.0, 2500.0, road_width, 20.0)
-	_road_width_slider.value_changed.connect(func(v: float) -> void: road_width = v)
+	_road_width_label = _opt_label("")
+	_road_box.add_child(_road_width_label)
+	_road_width_slider = _slider(_road_box, 300.0 * CityLayout.MAP_SCALE, 3000.0 * CityLayout.MAP_SCALE, road_width, 30.0 * CityLayout.MAP_SCALE)
+	_road_width_slider.value_changed.connect(func(v: float) -> void:
+		road_width = v
+		_sync_road_width_label())
+	_sync_road_width_label()
+
+	_parking_check = CheckButton.new()
+	_parking_check.text = "Curb parking (+%d)" % int(
+		CityLayout.PARKING_LANE_W * 2.0)
+	_parking_check.button_pressed = road_parking
+	_parking_check.focus_mode = Control.FOCUS_NONE
+	_parking_check.tooltip_text = "Parallel-parking bays on both curbs; adds their width automatically. Hover a road to toggle that road."
+	_parking_check.toggled.connect(_on_parking_toggle)
+	_road_box.add_child(_parking_check)
 
 	_sharp_check = CheckButton.new()
 	_sharp_check.text = "Sharp corners (T)"
@@ -305,7 +378,7 @@ func _build_ui() -> void:
 
 	_sidewalk_w_label = _opt_label("Sidewalk width (%d)" % int(road_sidewalk_w))
 	_road_box.add_child(_sidewalk_w_label)
-	_sidewalk_w_slider = _slider(_road_box, 120.0, 1200.0, road_sidewalk_w, 10.0)
+	_sidewalk_w_slider = _slider(_road_box, 180.0 * CityLayout.MAP_SCALE, 1800.0 * CityLayout.MAP_SCALE, road_sidewalk_w, 15.0 * CityLayout.MAP_SCALE)
 	_sidewalk_w_slider.value_changed.connect(func(v: float) -> void:
 		road_sidewalk_w = v
 		_sidewalk_w_label.text = "Sidewalk width (%d)" % int(v))
@@ -329,7 +402,7 @@ func _build_ui() -> void:
 
 	_xw_len_label = _opt_label("Crosswalk length (%d)" % int(crosswalk_len))
 	_road_box.add_child(_xw_len_label)
-	_xw_len_slider = _slider(_road_box, 120.0, 1200.0, crosswalk_len, 10.0)
+	_xw_len_slider = _slider(_road_box, 120.0 * CityLayout.MAP_SCALE, 1200.0 * CityLayout.MAP_SCALE, crosswalk_len, 10.0 * CityLayout.MAP_SCALE)
 	_xw_len_slider.value_changed.connect(func(v: float) -> void:
 		crosswalk_len = v
 		_xw_len_label.text = "Crosswalk length (%d)" % int(v))
@@ -338,13 +411,13 @@ func _build_ui() -> void:
 	_building_box.add_theme_constant_override("separation", 6)
 	vb.add_child(_building_box)
 	_building_box.add_child(_opt_label("Footprint W"))
-	_w_slider = _slider(_building_box, 200.0, 4000.0, b_preset.x, 20.0)
+	_w_slider = _slider(_building_box, 200.0 * CityLayout.MAP_SCALE, 4000.0 * CityLayout.MAP_SCALE, b_preset.x, 20.0 * CityLayout.MAP_SCALE)
 	_w_slider.value_changed.connect(func(v: float) -> void: b_preset.x = v)
 	_building_box.add_child(_opt_label("Footprint D"))
-	_d_slider = _slider(_building_box, 200.0, 4000.0, b_preset.y, 20.0)
+	_d_slider = _slider(_building_box, 200.0 * CityLayout.MAP_SCALE, 4000.0 * CityLayout.MAP_SCALE, b_preset.y, 20.0 * CityLayout.MAP_SCALE)
 	_d_slider.value_changed.connect(func(v: float) -> void: b_preset.y = v)
 	_building_box.add_child(_opt_label("Height"))
-	_h_slider = _slider(_building_box, 60.0, 900.0, b_height, 10.0)
+	_h_slider = _slider(_building_box, 60.0 * CityLayout.MAP_SCALE, 1200.0 * CityLayout.MAP_SCALE, b_height, 10.0 * CityLayout.MAP_SCALE)
 	_h_slider.value_changed.connect(func(v: float) -> void: b_height = v)
 
 	_building_box.add_child(_opt_label("Roof color"))
@@ -390,15 +463,15 @@ func _build_ui() -> void:
 	vb.add_child(_floor_box)
 	_floor_box.add_child(_opt_label("Floor slab W"))
 	_floor_w_slider = _slider(_floor_box, FLOOR_SIZE_MIN, FLOOR_SIZE_MAX,
-		f_preset.x, 20.0)
+		f_preset.x, 20.0 * CityLayout.MAP_SCALE)
 	_floor_w_slider.value_changed.connect(func(v: float) -> void: f_preset.x = v)
 	_floor_box.add_child(_opt_label("Floor slab D"))
 	_floor_d_slider = _slider(_floor_box, FLOOR_SIZE_MIN, FLOOR_SIZE_MAX,
-		f_preset.y, 20.0)
+		f_preset.y, 20.0 * CityLayout.MAP_SCALE)
 	_floor_d_slider.value_changed.connect(func(v: float) -> void: f_preset.y = v)
 	_floor_r_label = _opt_label("Corner radius (%d)" % int(f_radius))
 	_floor_box.add_child(_floor_r_label)
-	_floor_r_slider = _slider(_floor_box, 0.0, FLOOR_RADIUS_MAX, f_radius, 10.0)
+	_floor_r_slider = _slider(_floor_box, 0.0, FLOOR_RADIUS_MAX, f_radius, 10.0 * CityLayout.MAP_SCALE)
 	_floor_r_slider.value_changed.connect(func(v: float) -> void:
 		f_radius = v
 		_floor_r_label.text = "Corner radius (%d)" % int(v))
@@ -432,6 +505,134 @@ func _build_ui() -> void:
 	fcancel_b.tooltip_text = "Discard the in-progress outline (Esc)"
 	fcancel_b.pressed.connect(_cancel_floor_poly)
 	_floor_poly_row.add_child(fcancel_b)
+
+	_pavement_box = VBoxContainer.new()
+	_pavement_box.add_theme_constant_override("separation", 6)
+	vb.add_child(_pavement_box)
+	_pavement_box.add_child(_opt_label("Pavement W"))
+	var p_w := _slider(_pavement_box, 200.0 * CityLayout.MAP_SCALE,
+		12000.0 * CityLayout.MAP_SCALE, p_preset.x, 20.0 * CityLayout.MAP_SCALE)
+	p_w.value_changed.connect(func(v: float) -> void: p_preset.x = v)
+	_pavement_box.add_child(_opt_label("Pavement D"))
+	var p_d := _slider(_pavement_box, 200.0 * CityLayout.MAP_SCALE,
+		12000.0 * CityLayout.MAP_SCALE, p_preset.y, 20.0 * CityLayout.MAP_SCALE)
+	p_d.value_changed.connect(func(v: float) -> void: p_preset.y = v)
+	_pavement_box.add_child(_opt_label("Shape"))
+	var p_shape := OptionButton.new()
+	for n in SURFACE_SHAPE_NAMES:
+		p_shape.add_item(n)
+	p_shape.focus_mode = Control.FOCUS_NONE
+	p_shape.item_selected.connect(_on_pavement_shape_selected)
+	_pavement_box.add_child(p_shape)
+	_pavement_box.add_child(_opt_label("Material"))
+	var p_mat := OptionButton.new()
+	for n in CityLayout.PAVEMENT_MATERIALS:
+		p_mat.add_item(String(n))
+	p_mat.focus_mode = Control.FOCUS_NONE
+	p_mat.item_selected.connect(func(i: int) -> void:
+		p_material_idx = clampi(i, 0, CityLayout.PAVEMENT_MATERIALS.size() - 1))
+	_pavement_box.add_child(p_mat)
+	_pavement_box.add_child(_opt_label("Tint  #rrggbb (empty = default)"))
+	var p_tint_edit := LineEdit.new()
+	p_tint_edit.placeholder_text = "#9a9a9a"
+	p_tint_edit.text = p_tint
+	p_tint_edit.focus_mode = Control.FOCUS_ALL
+	p_tint_edit.text_changed.connect(func(t: String) -> void: p_tint = t.strip_edges())
+	_pavement_box.add_child(p_tint_edit)
+	_p_poly_row = HBoxContainer.new()
+	_p_poly_row.add_theme_constant_override("separation", 4)
+	_pavement_box.add_child(_p_poly_row)
+	var pfinish_b := Button.new()
+	pfinish_b.text = "Finish (Enter)"
+	pfinish_b.focus_mode = Control.FOCUS_NONE
+	pfinish_b.tooltip_text = "Close the pavement outline (needs 3+ points)"
+	pfinish_b.pressed.connect(_finish_pavement_poly)
+	_p_poly_row.add_child(pfinish_b)
+	var pundo_b := Button.new()
+	pundo_b.text = "Undo pt"
+	pundo_b.focus_mode = Control.FOCUS_NONE
+	pundo_b.pressed.connect(_undo_pavement_point)
+	_p_poly_row.add_child(pundo_b)
+	var pcancel_b := Button.new()
+	pcancel_b.text = "Cancel"
+	pcancel_b.focus_mode = Control.FOCUS_NONE
+	pcancel_b.pressed.connect(_cancel_pavement_poly)
+	_p_poly_row.add_child(pcancel_b)
+
+	_island_box = VBoxContainer.new()
+	_island_box.add_theme_constant_override("separation", 6)
+	vb.add_child(_island_box)
+	_island_box.add_child(_opt_label("Island W"))
+	var i_w := _slider(_island_box, 200.0 * CityLayout.MAP_SCALE,
+		12000.0 * CityLayout.MAP_SCALE, i_preset.x, 20.0 * CityLayout.MAP_SCALE)
+	i_w.value_changed.connect(func(v: float) -> void: i_preset.x = v)
+	_island_box.add_child(_opt_label("Island D"))
+	var i_d := _slider(_island_box, 200.0 * CityLayout.MAP_SCALE,
+		12000.0 * CityLayout.MAP_SCALE, i_preset.y, 20.0 * CityLayout.MAP_SCALE)
+	i_d.value_changed.connect(func(v: float) -> void: i_preset.y = v)
+	_island_box.add_child(_opt_label("Shape"))
+	var i_shape := OptionButton.new()
+	for n in SURFACE_SHAPE_NAMES:
+		i_shape.add_item(n)
+	i_shape.focus_mode = Control.FOCUS_NONE
+	i_shape.item_selected.connect(_on_island_shape_selected)
+	_island_box.add_child(i_shape)
+	_island_box.add_child(_opt_label("Surface"))
+	var i_surf := OptionButton.new()
+	for n in CityLayout.ISLAND_SURFACES:
+		i_surf.add_item(String(n))
+	i_surf.selected = i_surface_idx
+	i_surf.focus_mode = Control.FOCUS_NONE
+	i_surf.item_selected.connect(func(i: int) -> void:
+		i_surface_idx = clampi(i, 0, CityLayout.ISLAND_SURFACES.size() - 1))
+	_island_box.add_child(i_surf)
+	_island_box.add_child(_opt_label("Colour  #rrggbb (empty = default)"))
+	var i_color_edit := LineEdit.new()
+	i_color_edit.placeholder_text = "#a34a3f"
+	i_color_edit.text = i_color
+	i_color_edit.focus_mode = Control.FOCUS_ALL
+	i_color_edit.text_changed.connect(func(t: String) -> void: i_color = t.strip_edges())
+	_island_box.add_child(i_color_edit)
+	_i_height_label = _opt_label("Height (%d)" % int(i_height))
+	_island_box.add_child(_i_height_label)
+	var i_h := _slider(_island_box, CityLayout.ISLAND_HEIGHT_MIN,
+		CityLayout.ISLAND_HEIGHT_MAX, i_height, 2.0)
+	i_h.value_changed.connect(func(v: float) -> void:
+		i_height = v
+		_i_height_label.text = "Height (%d)" % int(v))
+	_island_box.add_child(_opt_label("Curb"))
+	var i_curb := OptionButton.new()
+	for n in CityLayout.ISLAND_CURBS:
+		i_curb.add_item(String(n).capitalize())
+	i_curb.selected = i_curb_idx
+	i_curb.focus_mode = Control.FOCUS_NONE
+	i_curb.item_selected.connect(func(i: int) -> void:
+		i_curb_idx = clampi(i, 0, CityLayout.ISLAND_CURBS.size() - 1))
+	_island_box.add_child(i_curb)
+	var i_solid := CheckButton.new()
+	i_solid.text = "Solid (collision arrives in Phase 4)"
+	i_solid.button_pressed = false
+	i_solid.disabled = true
+	i_solid.tooltip_text = "Stored only; collision arrives in Phase 4"
+	_island_box.add_child(i_solid)
+	_i_poly_row = HBoxContainer.new()
+	_i_poly_row.add_theme_constant_override("separation", 4)
+	_island_box.add_child(_i_poly_row)
+	var ifinish_b := Button.new()
+	ifinish_b.text = "Finish (Enter)"
+	ifinish_b.focus_mode = Control.FOCUS_NONE
+	ifinish_b.pressed.connect(_finish_island_poly)
+	_i_poly_row.add_child(ifinish_b)
+	var iundo_b := Button.new()
+	iundo_b.text = "Undo pt"
+	iundo_b.focus_mode = Control.FOCUS_NONE
+	iundo_b.pressed.connect(_undo_island_point)
+	_i_poly_row.add_child(iundo_b)
+	var icancel_b := Button.new()
+	icancel_b.text = "Cancel"
+	icancel_b.focus_mode = Control.FOCUS_NONE
+	icancel_b.pressed.connect(_cancel_island_poly)
+	_i_poly_row.add_child(icancel_b)
 
 	_prop_box = VBoxContainer.new()
 	_prop_box.add_theme_constant_override("separation", 6)
@@ -549,10 +750,16 @@ func _refresh_tool_options() -> void:
 	_building_box.visible = (tool == Tool.BUILDING)
 	if _floor_box != null:
 		_floor_box.visible = (tool == Tool.FLOOR)
+	if _pavement_box != null:
+		_pavement_box.visible = (tool == Tool.PAVEMENT)
+	if _island_box != null:
+		_island_box.visible = (tool == Tool.ISLAND)
 	_prop_box.visible = (tool == Tool.PROP)
 	_refresh_prop_height_visibility()
 	_sync_building_poly_row()
 	_sync_floor_poly_row()
+	_sync_pavement_poly_row()
+	_sync_island_poly_row()
 
 
 func _on_building_shape_selected(i: int) -> void:
@@ -579,6 +786,32 @@ func _sync_floor_poly_row() -> void:
 	if _floor_poly_row == null:
 		return
 	_floor_poly_row.visible = (f_shape_idx == 1)
+
+
+func _on_pavement_shape_selected(i: int) -> void:
+	p_shape_idx = clampi(i, 0, SURFACE_SHAPE_NAMES.size() - 1)
+	_p_pts.clear()
+	_sync_pavement_poly_row()
+	queue_redraw()
+
+
+func _sync_pavement_poly_row() -> void:
+	if _p_poly_row == null:
+		return
+	_p_poly_row.visible = (p_shape_idx == 1)
+
+
+func _on_island_shape_selected(i: int) -> void:
+	i_shape_idx = clampi(i, 0, SURFACE_SHAPE_NAMES.size() - 1)
+	_i_pts.clear()
+	_sync_island_poly_row()
+	queue_redraw()
+
+
+func _sync_island_poly_row() -> void:
+	if _i_poly_row == null:
+		return
+	_i_poly_row.visible = (i_shape_idx == 1)
 
 
 func _on_prop_selected(i: int) -> void:
@@ -1128,6 +1361,8 @@ func set_editing(on: bool) -> void:
 	_road_pts.clear()
 	_road_sharp.clear()
 	_b_pts.clear()
+	_p_pts.clear()
+	_i_pts.clear()
 	_panning = false
 	if player != null and is_instance_valid(player):
 		player.set("input_enabled", not on)
@@ -1173,6 +1408,14 @@ func _input(event: InputEvent) -> void:
 					_undo_floor_point()
 				elif tool == Tool.FLOOR:
 					_say("No slab points to undo")
+				elif tool == Tool.PAVEMENT and not _p_pts.is_empty():
+					_undo_pavement_point()
+				elif tool == Tool.PAVEMENT:
+					_say("No pavement points to undo")
+				elif tool == Tool.ISLAND and not _i_pts.is_empty():
+					_undo_island_point()
+				elif tool == Tool.ISLAND:
+					_say("No island points to undo")
 				get_viewport().set_input_as_handled()
 			return
 		if ke.echo:
@@ -1189,11 +1432,15 @@ func _input(event: InputEvent) -> void:
 				KEY_2:
 					_set_tool(Tool.BUILDING)
 				KEY_3:
-					_set_tool(Tool.PROP)
-				KEY_4:
-					_set_tool(Tool.ERASER)
-				KEY_5:
 					_set_tool(Tool.FLOOR)
+				KEY_4:
+					_set_tool(Tool.PROP)
+				KEY_5:
+					_set_tool(Tool.ERASER)
+				KEY_6:
+					_set_tool(Tool.PAVEMENT)
+				KEY_7:
+					_set_tool(Tool.ISLAND)
 				KEY_G:
 					snap_enabled = not snap_enabled
 					_sync_snap_box()
@@ -1227,6 +1474,10 @@ func _input(event: InputEvent) -> void:
 						_finish_building_poly()
 					elif tool == Tool.FLOOR and not _f_pts.is_empty():
 						_finish_floor_poly()
+					elif tool == Tool.PAVEMENT and not _p_pts.is_empty():
+						_finish_pavement_poly()
+					elif tool == Tool.ISLAND and not _i_pts.is_empty():
+						_finish_island_poly()
 				KEY_ESCAPE:
 					if not _road_pts.is_empty():
 						_road_pts.clear()
@@ -1236,6 +1487,10 @@ func _input(event: InputEvent) -> void:
 						_cancel_building_poly()
 					elif not _f_pts.is_empty():
 						_cancel_floor_poly()
+					elif not _p_pts.is_empty():
+						_cancel_pavement_poly()
+					elif not _i_pts.is_empty():
+						_cancel_island_poly()
 					elif _dragging:
 						_dragging = false
 						queue_redraw()
@@ -1266,6 +1521,12 @@ func _input(event: InputEvent) -> void:
 					elif not _f_pts.is_empty() and tool == Tool.FLOOR \
 							and f_shape_idx == 1:
 						_cancel_floor_poly()
+					elif not _p_pts.is_empty() and tool == Tool.PAVEMENT \
+							and p_shape_idx == 1:
+						_cancel_pavement_poly()
+					elif not _i_pts.is_empty() and tool == Tool.ISLAND \
+							and i_shape_idx == 1:
+						_cancel_island_poly()
 					elif _dragging:
 						_dragging = false
 						queue_redraw()
@@ -1278,7 +1539,9 @@ func _input(event: InputEvent) -> void:
 					_end_stroke()
 	elif event is InputEventMouseMotion:
 		var mm := event as InputEventMouseMotion
-		_hover = _world(mm.position)
+		if not _mouse_over_ui():
+			_hover = _world(mm.position)
+			_hover_valid = true
 		if _panning and player != null:
 			var cam := _cam()
 			var z := 1.0
@@ -1298,7 +1561,10 @@ func _process(_delta: float) -> void:
 	if not editing:
 		return
 	_fit_panel_height()
-	_hover = _snap(get_global_mouse_position())
+	if not _mouse_over_ui():
+		_hover = _axis_locked_point(_snap(get_global_mouse_position()))
+		_hover_valid = true
+	_sync_hovered_parking()
 	_sync_hovered_palm_height()
 	_sync_prop_editor_hover()
 	_update_hint()
@@ -1342,12 +1608,14 @@ func _fit_map_view() -> void:
 	var cam := _cam()
 	if cam == null or city == null or player == null:
 		return
-	var poly: PackedVector2Array = city.beach_polygon()
-	if poly.is_empty():
+	var polys: Array = city.beach_polygons()
+	if polys.is_empty():
 		return
-	var r := Rect2(poly[0], Vector2.ZERO)
-	for v in poly:
-		r = r.expand(v)
+	var first: PackedVector2Array = polys[0]
+	var r := Rect2(first[0], Vector2.ZERO)
+	for poly in polys:
+		for v in poly:
+			r = r.expand(v)
 	# Small margin so the waterline is not glued to the window edge.
 	r = r.grow(maxf(r.size.x, r.size.y) * 0.05)
 	var vp := get_viewport().get_visible_rect().size
@@ -1394,6 +1662,26 @@ func _world(screen_pos: Vector2) -> Vector2:
 	return xf * screen_pos
 
 
+func _view_world_rect(margin: float = 0.0) -> Rect2:
+	# Visible world rectangle. Custom _draw() commands are not culled per
+	# command, so the overlay rejects off-screen footprints itself (the
+	# shipped island otherwise submits thousands of prop/building outlines
+	# every frame and drops the editor to single-digit FPS).
+	var vp := get_viewport().get_visible_rect().size
+	var a := _world(Vector2.ZERO)
+	var b := _world(vp)
+	return Rect2(a, b - a).abs().grow(margin)
+
+
+static func _packed_bounds(pts: PackedVector2Array) -> Rect2:
+	if pts.is_empty():
+		return Rect2()
+	var r := Rect2(pts[0], Vector2.ZERO)
+	for i in range(1, pts.size()):
+		r = r.expand(pts[i])
+	return r
+
+
 func _view_zoom() -> float:
 	var cam := _cam()
 	if cam == null:
@@ -1407,6 +1695,19 @@ func _screen_width(world_w: float, screen_min: float) -> float:
 	return maxf(world_w, screen_min / _view_zoom())
 
 
+func _road_preview_step(points: Array) -> float:
+	# Bound the in-progress ghost's sample count: estimate the control
+	# polyline length and stretch the sampling step so a long curve cannot
+	# produce thousands of ribbon vertices. The ghost is an approximation;
+	# _finish_road() hands the real control points to city.add_road(),
+	# which builds the road at the normal 60px step.
+	var length := 0.0
+	for i in range(1, points.size()):
+		length += (points[i] as Vector2).distance_to(points[i - 1] as Vector2)
+	return maxf(ROAD_PREVIEW_STEP,
+		length / float(ROAD_PREVIEW_MAX_SAMPLES))
+
+
 func _flash_pulse(speed: float = 4.0) -> float:
 	# 0..1 sine pulse for flashing active road outlines.
 	return 0.5 + 0.5 * sin(float(Time.get_ticks_msec()) / 1000.0 * speed)
@@ -1418,6 +1719,28 @@ func _snap(p: Vector2) -> Vector2:
 	return Vector2(snappedf(p.x, SNAP_STEP), snappedf(p.y, SNAP_STEP))
 
 
+func _axis_lock_active() -> bool:
+	# Z held while drawing a road: constrain the next segment to a single
+	# axis (horizontal or vertical) from the previous control point, like
+	# the axis grip in CAD/drawing tools. Useful for clean grid roads.
+	return editing and tool == Tool.ROAD and not placing_crosswalk \
+		and _road_pts.size() >= 1 and Input.is_key_pressed(KEY_Z)
+
+
+func _axis_locked_point(p: Vector2) -> Vector2:
+	# Lock to the dominant cursor axis so the segment stays square to the
+	# grid; crossing the diagonal flips the axis without releasing Z. The
+	# free coordinate is already snapped by the caller, so placed points
+	# remain on-grid.
+	if not _axis_lock_active():
+		return p
+	var base: Vector2 = _road_pts[_road_pts.size() - 1]
+	var d := p - base
+	if absf(d.x) >= absf(d.y):
+		return Vector2(p.x, base.y)
+	return Vector2(base.x, p.y)
+
+
 func _set_tool(t: int) -> void:
 	tool = t
 	_dragging = false
@@ -1425,6 +1748,8 @@ func _set_tool(t: int) -> void:
 	_road_sharp.clear()
 	_b_pts.clear()
 	_f_pts.clear()
+	_p_pts.clear()
+	_i_pts.clear()
 	if t != Tool.ROAD and placing_crosswalk:
 		placing_crosswalk = false
 		_sync_xw_button()
@@ -1451,6 +1776,53 @@ func _sync_sharp_box() -> void:
 		_sharp_check.set_pressed_no_signal(road_sharp)
 
 
+func _sync_hovered_parking() -> void:
+	# Reflect the hovered road's actual parking state in the switch, so one
+	# click always toggles that road. Empty ground keeps the new-road default.
+	if _parking_check == null or not is_instance_valid(_parking_check):
+		return
+	if tool != Tool.ROAD or city == null or not _hover_valid:
+		return
+	var ri: int = city.road_at(_hover)
+	if ri < 0:
+		return
+	var roads: Array = city.get("roads")
+	if ri >= roads.size():
+		return
+	var has := float((roads[ri] as Dictionary).get("parking", 0.0)) > 0.0
+	if has != road_parking:
+		road_parking = has
+		_parking_check.set_pressed_no_signal(has)
+		_sync_road_width_label()
+
+
+func _sync_road_width_label() -> void:
+	if _road_width_label == null or not is_instance_valid(_road_width_label):
+		return
+	var bays := CityLayout.PARKING_LANE_W * 2.0 if road_parking else 0.0
+	_road_width_label.text = "New road width (travel %d / total %d)" % [
+		int(road_width), int(road_width + bays)]
+
+
+func _on_parking_toggle(on: bool) -> void:
+	# Also acts on the last road hovered outside the panel: the switch is the
+	# editor's per-road parking toggle, not just a new-road default.
+	road_parking = on
+	_sync_road_width_label()
+	if city == null or not city.has_method("set_road_parking"):
+		return
+	if not _hover_valid:
+		_say("Parking bays %s for new roads" % ("ON" if on else "OFF"))
+		return
+	var ri: int = city.road_at(_hover)
+	if ri < 0:
+		_say("Parking bays %s for new roads" % ("ON" if on else "OFF"))
+		return
+	if city.set_road_parking(ri, on):
+		_say("Road #%d: parking %s" % [ri, "ON" if on else "OFF"])
+		queue_redraw()
+
+
 func _on_crosswalk_arm(on: bool) -> void:
 	placing_crosswalk = on
 	_sync_xw_button()
@@ -1469,12 +1841,14 @@ func _sync_xw_button() -> void:
 
 
 func _on_apply_road_style() -> void:
-	# Push the tab's lanes / center / median / sidewalk onto the road
-	# under the cursor (new roads already inherit the tab values).
+	# Push the tab's lanes / center / median / sidewalk / parking onto the
+	# road last hovered outside the panel (new roads already inherit them).
 	if city == null or not city.has_method("apply_road_style"):
 		return
-	var w := _snap(get_global_mouse_position())
-	var ri: int = city.road_at(w)
+	if not _hover_valid:
+		_say("No road hovered to restyle")
+		return
+	var ri: int = city.road_at(_hover)
 	if ri < 0:
 		_say("No road hovered to restyle")
 		return
@@ -1482,10 +1856,12 @@ func _on_apply_road_style() -> void:
 		ROAD_CENTER_KEYS.size() - 1)]
 	var sk: String = ROAD_SIDEWALK_KEYS[clampi(road_sidewalk_idx, 0,
 		ROAD_SIDEWALK_KEYS.size() - 1)]
+	var bay: float = CityLayout.PARKING_LANE_W if road_parking else 0.0
 	if city.apply_road_style(ri, road_lanes, ck,
-			"median" if road_median else "none", sk, road_sidewalk_w):
-		_say("Road #%d: %d lanes %s%s sidewalk %s" % [ri, road_lanes, ck,
-			" +median" if road_median else "", sk])
+			"median" if road_median else "none", sk, road_sidewalk_w, bay):
+		_say("Road #%d: %d lanes %s%s sidewalk %s parking %s" % [
+			ri, road_lanes, ck, " +median" if road_median else "", sk,
+			"ON" if road_parking else "OFF"])
 	queue_redraw()
 
 
@@ -1507,6 +1883,12 @@ func _begin_stroke() -> void:
 			if _toggle_point_sharp_at(w):
 				queue_redraw()
 				return
+		# Z: axis lock. Constrain the new point to a horizontal or vertical
+		# line through the previous point (dominant cursor axis) so grids
+		# and straight runs stay clean.
+		if _axis_lock_active():
+			w = _axis_locked_point(w)
+			_hover = w
 		# Click-to-draw: each click adds a control point; double-click
 		# (or Enter) finishes the road through the collected points.
 		# New points inherit the current sharp mode (T / checkbox), so
@@ -1516,6 +1898,12 @@ func _begin_stroke() -> void:
 				and w.distance_to(_last_click_pos) < 24.0:
 			_finish_road()
 		else:
+			# A locked click directly on the last point would duplicate it
+			# (a zero-length segment); ask for movement along either axis.
+			if _axis_lock_active() \
+					and w.distance_to(_road_pts[_road_pts.size() - 1]) < 1.0:
+				_say("Axis lock: move along an axis to add a point")
+				return
 			_road_pts.append(w)
 			_road_sharp.append(road_sharp)
 			if road_sharp:
@@ -1545,6 +1933,12 @@ func _begin_stroke() -> void:
 		return
 	if tool == Tool.FLOOR and f_shape_idx == 1:
 		_add_floor_vertex(w)
+		return
+	if tool == Tool.PAVEMENT and p_shape_idx == 1:
+		_add_pavement_vertex(w)
+		return
+	if tool == Tool.ISLAND and i_shape_idx == 1:
+		_add_island_vertex(w)
 		return
 	_dragging = true
 	_drag_start = w
@@ -1675,6 +2069,167 @@ func _finish_floor_poly() -> void:
 	queue_redraw()
 
 
+# ------------------------------------------------------ pavement / island
+
+func _add_pavement_vertex(w: Vector2) -> void:
+	var now := Time.get_ticks_msec()
+	if _p_pts.size() >= 3:
+		if w.distance_to(_p_pts[0]) < 24.0:
+			_p_last_click_msec = 0
+			_finish_pavement_poly()
+			return
+		if now - _p_last_click_msec < 400 \
+				and w.distance_to(_p_last_click_pos) < 24.0:
+			_p_last_click_msec = 0
+			_finish_pavement_poly()
+			return
+	_p_pts.append(w)
+	_p_last_click_msec = now
+	_p_last_click_pos = w
+	_say("%d pavement points (double-click first point / Enter to finish, Esc cancels)" % _p_pts.size())
+	queue_redraw()
+
+
+func _undo_pavement_point() -> void:
+	if _p_pts.is_empty():
+		_say("No pavement points to undo")
+		return
+	_p_pts.pop_back()
+	_p_last_click_msec = 0
+	if _p_pts.is_empty():
+		_say("Pavement outline cleared")
+	else:
+		_say("%d pavement points (double-click first point / Enter to finish, Esc cancels)" % _p_pts.size())
+	queue_redraw()
+
+
+func _cancel_pavement_poly() -> void:
+	_p_pts.clear()
+	_p_last_click_msec = 0
+	_say("Pavement outline discarded")
+	queue_redraw()
+
+
+func _finish_pavement_poly() -> void:
+	if city == null:
+		_p_pts.clear()
+		return
+	if _p_pts.size() < 3:
+		_say("Pavement outline needs 3+ points")
+		return
+	var mat: String = String(CityLayout.PAVEMENT_MATERIALS[
+		clampi(p_material_idx, 0, CityLayout.PAVEMENT_MATERIALS.size() - 1)])
+	var idx: int = city.add_pavement(_p_pts, mat, p_tint)
+	if idx < 0:
+		_say("Invalid pavement outline (self-crossing or tiny)")
+		queue_redraw()
+		return
+	_say("Pavement #%d %s outline %d pts" % [idx, mat, _p_pts.size()])
+	_p_pts.clear()
+	_p_last_click_msec = 0
+	queue_redraw()
+
+
+func _stamp_pavement(rect: Rect2) -> void:
+	if city == null:
+		return
+	var r := rect.abs()
+	if r.size.x < 1.0 or r.size.y < 1.0:
+		return
+	var pts := [r.position, Vector2(r.end.x, r.position.y), r.end,
+		Vector2(r.position.x, r.end.y)]
+	var mat: String = String(CityLayout.PAVEMENT_MATERIALS[
+		clampi(p_material_idx, 0, CityLayout.PAVEMENT_MATERIALS.size() - 1)])
+	var idx: int = city.add_pavement(pts, mat, p_tint)
+	if idx < 0:
+		_say("Invalid pavement rectangle")
+		return
+	_say("Pavement #%d %s %dx%d at (%d, %d)" % [idx, mat, int(r.size.x),
+		int(r.size.y), int(r.get_center().x), int(r.get_center().y)])
+
+
+func _add_island_vertex(w: Vector2) -> void:
+	var now := Time.get_ticks_msec()
+	if _i_pts.size() >= 3:
+		if w.distance_to(_i_pts[0]) < 24.0:
+			_i_last_click_msec = 0
+			_finish_island_poly()
+			return
+		if now - _i_last_click_msec < 400 \
+				and w.distance_to(_i_last_click_pos) < 24.0:
+			_i_last_click_msec = 0
+			_finish_island_poly()
+			return
+	_i_pts.append(w)
+	_i_last_click_msec = now
+	_i_last_click_pos = w
+	_say("%d island points (double-click first point / Enter to finish, Esc cancels)" % _i_pts.size())
+	queue_redraw()
+
+
+func _undo_island_point() -> void:
+	if _i_pts.is_empty():
+		_say("No island points to undo")
+		return
+	_i_pts.pop_back()
+	_i_last_click_msec = 0
+	if _i_pts.is_empty():
+		_say("Island outline cleared")
+	else:
+		_say("%d island points (double-click first point / Enter to finish, Esc cancels)" % _i_pts.size())
+	queue_redraw()
+
+
+func _cancel_island_poly() -> void:
+	_i_pts.clear()
+	_i_last_click_msec = 0
+	_say("Island outline discarded")
+	queue_redraw()
+
+
+func _finish_island_poly() -> void:
+	if city == null:
+		_i_pts.clear()
+		return
+	if _i_pts.size() < 3:
+		_say("Island outline needs 3+ points")
+		return
+	var surf: String = String(CityLayout.ISLAND_SURFACES[
+		clampi(i_surface_idx, 0, CityLayout.ISLAND_SURFACES.size() - 1)])
+	var curb: String = String(CityLayout.ISLAND_CURBS[
+		clampi(i_curb_idx, 0, CityLayout.ISLAND_CURBS.size() - 1)])
+	var idx: int = city.add_island(_i_pts, surf, i_color, i_height, curb, false)
+	if idx < 0:
+		_say("Invalid island outline (self-crossing or tiny)")
+		queue_redraw()
+		return
+	_say("Island #%d %s %s curb %d pts" % [idx, surf, curb, _i_pts.size()])
+	_i_pts.clear()
+	_i_last_click_msec = 0
+	queue_redraw()
+
+
+func _stamp_island(rect: Rect2) -> void:
+	if city == null:
+		return
+	var r := rect.abs()
+	if r.size.x < 1.0 or r.size.y < 1.0:
+		return
+	var pts := [r.position, Vector2(r.end.x, r.position.y), r.end,
+		Vector2(r.position.x, r.end.y)]
+	var surf: String = String(CityLayout.ISLAND_SURFACES[
+		clampi(i_surface_idx, 0, CityLayout.ISLAND_SURFACES.size() - 1)])
+	var curb: String = String(CityLayout.ISLAND_CURBS[
+		clampi(i_curb_idx, 0, CityLayout.ISLAND_CURBS.size() - 1)])
+	var idx: int = city.add_island(pts, surf, i_color, i_height, curb, false)
+	if idx < 0:
+		_say("Invalid island rectangle")
+		return
+	_say("Island #%d %s %s %dx%d at (%d, %d)" % [idx, surf, curb,
+		int(r.size.x), int(r.size.y), int(r.get_center().x),
+		int(r.get_center().y)])
+
+
 func _end_stroke() -> void:
 	if not _dragging:
 		return
@@ -1695,12 +2250,20 @@ func _end_stroke() -> void:
 			_stamp_building(Rect2(rect.get_center() - b_preset * 0.5, b_preset))
 		elif tool == Tool.FLOOR and f_shape_idx == 0:
 			_stamp_floor(Rect2(rect.get_center() - f_preset * 0.5, f_preset))
+		elif tool == Tool.PAVEMENT and p_shape_idx == 0:
+			_stamp_pavement(Rect2(rect.get_center() - p_preset * 0.5, p_preset))
+		elif tool == Tool.ISLAND and i_shape_idx == 0:
+			_stamp_island(Rect2(rect.get_center() - i_preset * 0.5, i_preset))
 		queue_redraw()
 		return
 	if tool == Tool.BUILDING:
 		_stamp_building(rect)
 	elif tool == Tool.FLOOR and f_shape_idx == 0:
 		_stamp_floor(rect)
+	elif tool == Tool.PAVEMENT and p_shape_idx == 0:
+		_stamp_pavement(rect)
+	elif tool == Tool.ISLAND and i_shape_idx == 0:
+		_stamp_island(rect)
 	queue_redraw()
 
 
@@ -1717,7 +2280,7 @@ func _plant_crosswalk_at(w: Vector2) -> void:
 			float(frame[2]), crosswalk_len)
 		_say("Crosswalk #%d on road (w %d)" % [idx, int(float(frame[2]))])
 	else:
-		var idx2: int = city.add_crosswalk(w, prop_rot, 1000.0, crosswalk_len)
+		var idx2: int = city.add_crosswalk(w, prop_rot, 1000.0 * CityLayout.MAP_SCALE, crosswalk_len)
 		_say("Crosswalk #%d (no road nearby, R rotates)" % idx2)
 
 
@@ -1743,11 +2306,16 @@ func _finish_road() -> void:
 		ROAD_SIDEWALK_KEYS.size() - 1)]
 	var i: int = city.add_road(_road_pts, road_width, _road_sharp,
 		road_lanes, ck, "median" if road_median else "none", sk,
-		road_sidewalk_w)
+		road_sidewalk_w, 0, false,
+		CityLayout.PARKING_LANE_W if road_parking else 0.0)
 	if n_sharp > 0:
-		_say("Road #%d  %d points (%d sharp)  width %d" % [i, count, n_sharp, int(road_width)])
+		_say("Road #%d  %d points (%d sharp)  width %d%s" % [
+			i, count, n_sharp, int(road_width),
+			" +parking" if road_parking else ""])
 	else:
-		_say("Road #%d  %d points  width %d" % [i, count, int(road_width)])
+		_say("Road #%d  %d points  width %d%s" % [
+			i, count, int(road_width),
+			" +parking" if road_parking else ""])
 	_road_pts.clear()
 	_road_sharp.clear()
 	queue_redraw()
@@ -1919,6 +2487,8 @@ func _on_save() -> void:
 		var m := 0
 		var r := 0
 		var x := 0
+		var pv := 0
+		var isl := 0
 		if city.get("buildings") != null:
 			n = (city.get("buildings") as Array).size()
 		if city.get("floors") != null:
@@ -1929,7 +2499,11 @@ func _on_save() -> void:
 			r = (city.get("roads") as Array).size()
 		if city.get("crosswalks") != null:
 			x = (city.get("crosswalks") as Array).size()
-		_say("Saved %d buildings, %d floors, %d props, %d roads, %d crosswalks -> user://von_city_map.json" % [n, fl, m, r, x])
+		if city.get("pavements") != null:
+			pv = (city.get("pavements") as Array).size()
+		if city.get("islands") != null:
+			isl = (city.get("islands") as Array).size()
+		_say("Saved %d buildings, %d floors, %d props, %d roads, %d crosswalks, %d pavement, %d islands -> user://von_city_map.json" % [n, fl, m, r, x, pv, isl])
 	else:
 		_say("Save FAILED")
 
@@ -1947,7 +2521,7 @@ func _on_clear() -> void:
 	if city == null:
 		return
 	city.clear_map()
-	_say("Cleared roads / buildings / floors / props / crosswalks")
+	_say("Cleared roads / buildings / floors / props / crosswalks / surfaces")
 
 
 func _on_regen() -> void:
@@ -1967,22 +2541,31 @@ func _counts() -> String:
 	var nr := (city.get("roads") as Array).size()
 	var nx := (city.get("crosswalks") as Array).size() \
 		if city.get("crosswalks") != null else 0
-	return "%d buildings  %d floors  %d props  %d roads  %d crosswalks" % [nb, nf, np, nr, nx]
+	var npav := (city.get("pavements") as Array).size() \
+		if city.get("pavements") != null else 0
+	var nisl := (city.get("islands") as Array).size() \
+		if city.get("islands") != null else 0
+	return "%d buildings  %d floors  %d props  %d roads  %d crosswalks  %d pavement  %d islands" % [
+		nb, nf, np, nr, nx, npav, nisl]
 
 
 func _update_hint() -> void:
-	var names := ["ROAD", "BUILDING", "FLOOR", "PROP", "ERASER"]
+	var names := ["ROAD", "BUILDING", "FLOOR", "PROP", "ERASER",
+		"PAVEMENT", "ISLAND"]
 	var build_tip := "LMB-drag footprint / click preset"
 	if b_shape_idx == 1:
 		build_tip = "LMB add vertex, click 1st pt / double-click / Enter finish, Ctrl+Z undo, RMB/Esc cancel"
 	var floor_tip := "LMB-drag slab / click preset, corner radius slider rounds the pour"
 	if f_shape_idx == 1:
 		floor_tip = "LMB add vertex, click 1st pt / double-click / Enter finish, Ctrl+Z undo, RMB/Esc cancel"
-	var tips := ["LMB add point, double-click/Enter finish, Ctrl+Z undo, T sharp, X point, C road, Shift-click point, XWALK arm for zebras",
+	var pave_tip := "LMB-drag lot / click preset, material + tint below; Polygon: LMB add vertex, Enter finish"
+	var isle_tip := "LMB-drag island / click preset, surface + colour + height + curb; Polygon: LMB add vertex, Enter finish"
+	var tips := ["LMB add point, double-click/Enter finish, Ctrl+Z undo, Z axis lock, T sharp, X point, C road, Shift-click point, XWALK arm for zebras",
 		build_tip, floor_tip,
 		"LMB plant, R rotate, layer editor below: type default vs hovered prop",
-		"LMB erase prop/building/floor/crosswalk/road"]
-	_hint.text = "EDITING  [%s: %s]  RMB erase  MMB/WASD pan  wheel zoom  F fit map  1-5 tools  G snap  F5 save  F9 load  E exit   |   %s" % [
+		"LMB erase prop/island/building/floor/pavement/crosswalk/road",
+		pave_tip, isle_tip]
+	_hint.text = "EDITING  [%s: %s]  RMB erase  MMB/WASD pan  wheel zoom  F fit map  1-7 tools  G snap  F5 save  F9 load  E exit   |   %s" % [
 		names[clampi(tool, 0, names.size() - 1)],
 		tips[clampi(tool, 0, tips.size() - 1)], _counts()]
 
@@ -2019,53 +2602,106 @@ func _draw() -> void:
 		return
 	# Walkable edge (beach waterline) + grass edge so placements can
 	# use the whole beach. Walkable draws wider/brighter.
-	if city.has_method("beach_polygon"):
-		var edge: PackedVector2Array = city.beach_polygon()
-		if edge.size() >= 2:
-			var eclosed := PackedVector2Array(edge)
-			eclosed.append(edge[0])
-			draw_polyline(eclosed, Color(0.4, 0.8, 1.0, 0.7), 24.0)
-	if city.has_method("island_polygon"):
-		var shore: PackedVector2Array = city.island_polygon()
-		if shore.size() >= 2:
-			var closed := PackedVector2Array(shore)
-			closed.append(shore[0])
-			draw_polyline(closed, Color(0.5, 1.0, 0.5, 0.6), 8.0)
+	if city.has_method("beach_polygons"):
+		for edge in city.beach_polygons():
+			if edge.size() >= 2:
+				var eclosed := PackedVector2Array(edge)
+				eclosed.append(edge[0])
+				draw_polyline(eclosed, Color(0.4, 0.8, 1.0, 0.7), 24.0)
+	if city.has_method("island_polygons"):
+		for shore in city.island_polygons():
+			if shore.size() >= 2:
+				var closed := PackedVector2Array(shore)
+				closed.append(shore[0])
+				draw_polyline(closed, Color(0.5, 1.0, 0.5, 0.6), 8.0)
+	# Only the visible slice of the map is drawn: custom draw commands are
+	# not culled individually, and the full island overlay costs thousands
+	# of commands per frame.
+	var view := _view_world_rect(600.0)
 	# Faint collider outlines so the 2D footprints stay visible over the 3D.
 	for d in (city.get("buildings") as Array):
-		_draw_building_outline(d as Dictionary)
+		var bd: Dictionary = d
+		var bb: Rect2
+		if bd.has("points") and (bd["points"] as Array).size() >= 3:
+			bb = _packed_bounds(PackedVector2Array(bd["points"] as Array))
+		else:
+			bb = Rect2((bd["pos"] as Vector2) - (bd["size"] as Vector2) * 0.5,
+				bd["size"] as Vector2)
+		if view.intersects(bb):
+			_draw_building_outline(bd)
 	# Placed floor slabs: rounded-rect outlines (block sidewalks).
 	if city.get("floors") != null:
 		for fd in (city.get("floors") as Array):
-			_draw_floor_outline(fd as Dictionary)
-	for d in (city.get("props") as Array):
-		var pos2: Vector2 = d["pos"]
-		var rad := float(d.get("radius", 35.0))
-		if String(d.get("id", "")) == "stopsign" and (d.get("foot", Vector2.ZERO) as Vector2).x > 0.0:
-			# Panel footprint: rotated rect matching the 2D collider.
-			var ff: Vector2 = d["foot"]
-			var fr := deg_to_rad(-float(d.get("rot", 0.0)))
-			draw_set_transform(pos2, fr, Vector2.ONE)
-			draw_rect(Rect2(-ff * 0.5, ff), Color(0.5, 1, 0.5, 0.5), false, 3.0)
-			draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
-			draw_arc(pos2, 120.0, 0.0, TAU, 24, Color(0.5, 1, 0.5, 0.5), 3.0)
-		else:
-			draw_arc(pos2, maxf(rad, 60.0), 0.0, TAU, 24, Color(0.5, 1, 0.5, 0.5), 3.0)
-		# Facing tick so planted rotations stay visible top-down.
-		var pr := deg_to_rad(float(d.get("rot", 0.0)))
-		var pdir := Vector2(sin(pr), cos(pr))
-		var rr := maxf(rad, 60.0)
-		draw_line(pos2, pos2 + pdir * (rr + 90.0), Color(0.5, 1, 0.5, 0.8), 3.0)
+			var fdd: Dictionary = fd
+			var fb: Rect2
+			if fdd.has("points") and (fdd["points"] as Array).size() >= 3:
+				fb = _packed_bounds(PackedVector2Array(fdd["points"] as Array))
+			else:
+				fb = Rect2((fdd["pos"] as Vector2) - (fdd["size"] as Vector2) * 0.5,
+					fdd["size"] as Vector2)
+			fb = fb.grow(float(fdd.get("radius", 0.0)))
+			if view.intersects(fb):
+				_draw_floor_outline(fdd)
+	# Freeform pavement and raised island outlines.
+	if city.get("pavements") != null:
+		for sd in (city.get("pavements") as Array):
+			var sp := CityLayout.surface_poly(sd as Dictionary)
+			if sp.size() >= 3 \
+					and view.intersects(CityLayout.surface_bounds(sp)):
+				_draw_pavement_outline(sd as Dictionary)
+	if city.get("islands") != null:
+		for sd in (city.get("islands") as Array):
+			var sp := CityLayout.surface_poly(sd as Dictionary)
+			if sp.size() >= 3 \
+					and view.intersects(CityLayout.surface_bounds(sp)):
+				_draw_island_outline(sd as Dictionary)
+	# Props: cull off-screen and skip them wholesale when they are smaller
+	# than a pixel on screen (fit-island zoom draws nothing useful anyway).
+	if 60.0 * _view_zoom() >= 1.0:
+		var prop_view := view.grow(300.0)
+		for d in (city.get("props") as Array):
+			var pos2: Vector2 = d["pos"]
+			if not prop_view.has_point(pos2):
+				continue
+			var rad := float(d.get("radius", 35.0))
+			if String(d.get("id", "")) in PANEL_PROP_IDS and (d.get("foot", Vector2.ZERO) as Vector2).x > 0.0:
+				# Panel footprint: rotated rect matching the 2D collider.
+				var ff: Vector2 = d["foot"]
+				var fr := deg_to_rad(-float(d.get("rot", 0.0)))
+				draw_set_transform(pos2, fr, Vector2.ONE)
+				draw_rect(Rect2(-ff * 0.5, ff), Color(0.5, 1, 0.5, 0.5), false, 3.0)
+				draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+				draw_arc(pos2, 120.0, 0.0, TAU, 24, Color(0.5, 1, 0.5, 0.5), 3.0)
+			else:
+				draw_arc(pos2, maxf(rad, 60.0), 0.0, TAU, 24, Color(0.5, 1, 0.5, 0.5), 3.0)
+			# Facing tick so planted rotations stay visible top-down.
+			var pr := deg_to_rad(float(d.get("rot", 0.0)))
+			var pdir := Vector2(sin(pr), cos(pr))
+			var rr := maxf(rad, 60.0)
+			draw_line(pos2, pos2 + pdir * (rr + 90.0), Color(0.5, 1, 0.5, 0.8), 3.0)
 	var _pulse := _flash_pulse()
 	var _road_active := (tool == Tool.ROAD)
 	var _hover_road := -1
 	if _road_active and city.has_method("road_at"):
 		_hover_road = city.road_at(_hover)
 	var _roads: Array = city.get("roads")
+	# Cached centerlines: resampling every road in _draw() cost ~13 ms per
+	# frame on the shipped island, on top of road_at()'s own full pass.
+	var _road_polys: Array = city.get_road_polylines_cached() \
+		if city.has_method("get_road_polylines_cached") else []
+	# Road bounds are grown by the widest ribbon + sidewalks so a road whose
+	# centerline is just off-screen still draws its edge into view.
+	var road_view := view.grow(2500.0)
 	for ri in range(_roads.size()):
 		var rd: Dictionary = _roads[ri]
-		var rp: PackedVector2Array = city.sample_curve(
-			rd["points"] as Array, 60.0, rd.get("sharp", []))
+		var rp: PackedVector2Array
+		if ri < _road_polys.size():
+			rp = _road_polys[ri]["pts"] as PackedVector2Array
+			if not road_view.intersects(_road_polys[ri]["bounds"] as Rect2):
+				continue
+		else:
+			rp = city.sample_curve(rd["points"] as Array, 60.0,
+				rd.get("sharp", []))
 		if rp.size() >= 2:
 			# Always visible: at least 6 screen px wide. Flashes while
 			# the Road tool is active; the hovered road flashes harder.
@@ -2097,9 +2733,12 @@ func _draw() -> void:
 	# Manual crosswalks: rotated rects (width across, length along).
 	# Auto zebras are derived at build time and not drawn here.
 	if city != null and city.has_method("get_crosswalks"):
+		var xw_view := view.grow(2000.0)
 		for cd in (city.get("crosswalks") as Array):
 			var cp: Vector2 = (cd as Dictionary)["pos"]
-			var cw := float((cd as Dictionary).get("width", 1000.0))
+			if not xw_view.has_point(cp):
+				continue
+			var cw := float((cd as Dictionary).get("width", 1000.0 * CityLayout.MAP_SCALE))
 			var cl := float((cd as Dictionary).get("length", 360.0))
 			var ca := deg_to_rad(-float((cd as Dictionary).get("angle", 0.0)))
 			draw_set_transform(cp, ca, Vector2.ONE)
@@ -2160,7 +2799,8 @@ func _draw() -> void:
 			prev.append(_hover)
 			var prev_sharp: Array = _road_sharp.duplicate()
 			prev_sharp.append(road_sharp)
-			var pp: PackedVector2Array = city.sample_curve(prev, 60.0, prev_sharp)
+			var pp: PackedVector2Array = city.sample_curve(
+				prev, _road_preview_step(prev), prev_sharp)
 			if pp.size() >= 2:
 				_draw_road_ghost(pp, _pulse)
 				var pw := _screen_width(4.0, 5.0) * (1.0 + 0.35 * _pulse)
@@ -2179,10 +2819,25 @@ func _draw() -> void:
 			fpoly.append(fpoly[0])
 			draw_polyline(fpoly, Color(0.7, 0.7, 0.68, 0.9),
 				_screen_width(4.0, 3.0), true)
+	elif _dragging and tool == Tool.PAVEMENT and p_shape_idx == 0:
+		var prect := _drag_rect()
+		var pc := _surface_material_color(_current_pavement_material())
+		draw_rect(prect, Color(pc.r, pc.g, pc.b, 0.22), true)
+		draw_rect(prect, Color(pc.r, pc.g, pc.b, 0.9), false,
+			_screen_width(4.0, 3.0))
+	elif _dragging and tool == Tool.ISLAND and i_shape_idx == 0:
+		var irect := _drag_rect()
+		draw_rect(irect, Color(0.55, 1.0, 0.95, 0.18), true)
+		draw_rect(irect, Color(0.55, 1.0, 0.95, 0.9), false,
+			_screen_width(4.0, 3.0), true)
 	elif tool == Tool.BUILDING and b_shape_idx == 1 and not _b_pts.is_empty():
 		_draw_building_poly_ghost(_pulse)
 	elif tool == Tool.FLOOR and f_shape_idx == 1 and not _f_pts.is_empty():
 		_draw_floor_poly_ghost(_pulse)
+	elif tool == Tool.PAVEMENT and p_shape_idx == 1 and not _p_pts.is_empty():
+		_draw_pavement_poly_ghost(_pulse)
+	elif tool == Tool.ISLAND and i_shape_idx == 1 and not _i_pts.is_empty():
+		_draw_island_poly_ghost(_pulse)
 	else:
 		var c := Color(1, 1, 1, 0.8)
 		if tool == Tool.ROAD:
@@ -2200,6 +2855,24 @@ func _draw() -> void:
 				draw_colored_polygon(fpre, Color(0.7, 0.7, 0.68, 0.15))
 				fpre.append(fpre[0])
 				draw_polyline(fpre, Color(0.7, 0.7, 0.68, 0.5),
+					_screen_width(2.0, 2.0), true)
+		elif tool == Tool.PAVEMENT:
+			c = Color(1.0, 0.72, 0.25, 0.85)
+			if p_shape_idx == 0:
+				var ppre := Rect2(_hover - p_preset * 0.5, p_preset)
+				var pmc := _surface_material_color(
+					_current_pavement_material())
+				draw_rect(ppre, Color(pmc.r, pmc.g, pmc.b,
+					0.12 + 0.06 * _pulse), true)
+				draw_rect(ppre, Color(pmc.r, pmc.g, pmc.b, 0.55),
+					false, _screen_width(2.0, 2.0), true)
+		elif tool == Tool.ISLAND:
+			c = Color(0.55, 1.0, 0.95, 0.9)
+			if i_shape_idx == 0:
+				var ipre := Rect2(_hover - i_preset * 0.5, i_preset)
+				draw_rect(ipre, Color(0.55, 1.0, 0.95,
+					0.10 + 0.06 * _pulse), true)
+				draw_rect(ipre, Color(0.55, 1.0, 0.95, 0.55), false,
 					_screen_width(2.0, 2.0), true)
 		elif tool == Tool.PROP:
 			c = Color(0.5, 1, 0.5, 0.8)
@@ -2277,6 +2950,105 @@ func _draw_floor_outline(d: Dictionary) -> void:
 	draw_polyline(poly, Color(0.7, 0.7, 0.68, 0.35), 3.0, true)
 
 
+func _current_pavement_material() -> String:
+	return String(CityLayout.PAVEMENT_MATERIALS[
+		clampi(p_material_idx, 0, CityLayout.PAVEMENT_MATERIALS.size() - 1)])
+
+
+func _surface_material_color(material: String) -> Color:
+	match material:
+		"concrete":
+			return Color(0.76, 0.76, 0.73)
+		"brick":
+			return Color(0.66, 0.32, 0.27)
+		"grass":
+			return Color(0.32, 0.62, 0.30)
+		"gravel":
+			return Color(0.55, 0.49, 0.38)
+		_:
+			return Color(0.58, 0.58, 0.58)
+
+
+func _draw_pavement_outline(d: Dictionary) -> void:
+	var poly := CityLayout.surface_poly(d)
+	if poly.size() < 3:
+		return
+	var c := _surface_material_color(String(d.get("material", "asphalt")))
+	var tint := String(d.get("tint", ""))
+	if tint != "" and Color.html_is_valid(tint):
+		c = Color.html(tint)
+	draw_colored_polygon(poly, Color(c.r, c.g, c.b, 0.16))
+	var closed := PackedVector2Array(poly)
+	closed.append(poly[0])
+	draw_polyline(closed, Color(c.r, c.g, c.b, 0.55), 3.0, true)
+
+
+func _draw_island_outline(d: Dictionary) -> void:
+	var poly := CityLayout.surface_poly(d)
+	if poly.size() < 3:
+		return
+	var c := _surface_material_color(String(d.get("surface", "concrete")))
+	var tint := String(d.get("color", ""))
+	if tint != "" and Color.html_is_valid(tint):
+		c = Color.html(tint)
+	draw_colored_polygon(poly, Color(c.r, c.g, c.b, 0.22))
+	var closed := PackedVector2Array(poly)
+	closed.append(poly[0])
+	draw_polyline(closed, Color(0.9, 1.0, 1.0, 0.65), 4.0, true)
+	# Inward ticks read as a raised curb from above without a 3D preview.
+	var center := Vector2.ZERO
+	for q in poly:
+		center += q
+	center /= float(poly.size())
+	for i in range(poly.size()):
+		var a := poly[i]
+		var b := poly[(i + 1) % poly.size()]
+		var m := (a + b) * 0.5
+		var inward := center - m
+		if inward.length() < 0.001:
+			continue
+		var tick := minf(110.0, a.distance_to(b) * 0.18)
+		draw_line(m, m + inward.normalized() * tick,
+			Color(0.9, 1.0, 1.0, 0.45), 2.0)
+
+
+func _draw_surface_poly_ghost(pts_arr: Array, col: Color,
+		pulse: float) -> void:
+	if pts_arr.is_empty():
+		return
+	var pts := PackedVector2Array(pts_arr)
+	pts.append(_hover)
+	var w := _screen_width(4.0, 3.0)
+	var edge_c := Color(col.r, col.g, col.b, 0.55 + 0.3 * pulse)
+	if pts.size() >= 3 and _polygon_fillable(pts):
+		draw_colored_polygon(pts, Color(col.r, col.g, col.b,
+			0.14 + 0.08 * pulse))
+	if pts.size() >= 2:
+		var closed := PackedVector2Array(pts)
+		closed.append(pts[0])
+		draw_polyline(closed, edge_c, w, true)
+	var vr := maxf(12.0, 8.0 / _view_zoom())
+	for v in pts_arr:
+		draw_circle(v, vr, Color(col.r, col.g, col.b, 0.6 + 0.4 * pulse))
+	draw_arc(pts_arr[0], vr * 1.8, 0.0, TAU, 24, edge_c, w, true)
+	draw_line(_hover - Vector2(24, 0), _hover + Vector2(24, 0),
+		Color(col.r, col.g, col.b, 0.8), 3.0)
+	draw_line(_hover - Vector2(0, 24), _hover + Vector2(0, 24),
+		Color(col.r, col.g, col.b, 0.8), 3.0)
+
+
+func _draw_pavement_poly_ghost(pulse: float) -> void:
+	var c := _surface_material_color(_current_pavement_material())
+	var tint := p_tint
+	if tint != "" and Color.html_is_valid(tint):
+		c = Color.html(tint)
+	_draw_surface_poly_ghost(_p_pts, c, pulse)
+
+
+func _draw_island_poly_ghost(pulse: float) -> void:
+	_draw_surface_poly_ghost(_i_pts, Color(0.55, 1.0, 0.95), pulse)
+
+
 func _draw_building_poly_ghost(pulse: float) -> void:
 	# In-progress custom outline: translucent fill through the cursor,
 	# edges + vertex dots, first vertex ringed so the click-to-close
@@ -2352,6 +3124,14 @@ func _offset_polyline(samples: PackedVector2Array, normals: Array, offset: float
 	return out
 
 
+func _polygon_fillable(poly: PackedVector2Array) -> bool:
+	# draw_colored_polygon() ear-clips its input; a ribbon that folds over
+	# itself on a tight kink is rejected with an engine error every frame.
+	# Test first and drop just that fill (outlines still draw).
+	return poly.size() >= 3 \
+		and not Geometry2D.triangulate_polygon(poly).is_empty()
+
+
 func _ribbon_polygon(samples: PackedVector2Array, normals: Array, half: float) -> PackedVector2Array:
 	# Left edge forward + right edge reversed = closed ribbon outline.
 	var poly := PackedVector2Array()
@@ -2369,7 +3149,11 @@ func _draw_road_ghost(samples: PackedVector2Array, pulse: float) -> void:
 	if samples.size() < 2:
 		return
 	var normals := _road_preview_normals(samples)
-	var hw := road_width * 0.5
+	# Asphalt footprint = authored width + the outward shoulder the 3D
+	# ribbon paints; the sidewalk ring starts at that edge. Lane hints stay
+	# on the authored width (paint is not widened).
+	var paint_hw := road_width * 0.5
+	var hw := paint_hw + CityLayout.ROAD_SHOULDER_W
 	var edge_w := _screen_width(2.0, 2.0)
 	# Sidewalk total footprint first (underneath the asphalt).
 	var side_key: String = ROAD_SIDEWALK_KEYS[clampi(road_sidewalk_idx, 0, ROAD_SIDEWALK_KEYS.size() - 1)]
@@ -2379,7 +3163,7 @@ func _draw_road_ghost(samples: PackedVector2Array, pulse: float) -> void:
 		var sw := road_sidewalk_w * 1.25
 		var total_hw := hw + sw
 		var side_poly := _ribbon_polygon(samples, normals, total_hw)
-		if side_poly.size() >= 3:
+		if _polygon_fillable(side_poly):
 			draw_colored_polygon(side_poly, Color(0.4, 0.8, 1.0, 0.10 + 0.05 * pulse))
 		var left_side: String = side_key
 		if left_side == "both" or left_side == "left":
@@ -2390,7 +3174,7 @@ func _draw_road_ghost(samples: PackedVector2Array, pulse: float) -> void:
 				Color(0.4, 0.8, 1.0, 0.45 + 0.25 * pulse), edge_w, true)
 	# Asphalt fill + edges.
 	var poly := _ribbon_polygon(samples, normals, hw)
-	if poly.size() >= 3:
+	if _polygon_fillable(poly):
 		draw_colored_polygon(poly, Color(1, 0.85, 0.2, 0.16 + 0.10 * pulse))
 	var edge_c := Color(1, 0.85, 0.2, 0.55 + 0.30 * pulse)
 	draw_polyline(_offset_polyline(samples, normals, -hw), edge_c, edge_w, true)
@@ -2399,9 +3183,9 @@ func _draw_road_ghost(samples: PackedVector2Array, pulse: float) -> void:
 	draw_circle(samples[samples.size() - 1], hw, Color(1, 0.85, 0.2, 0.14 + 0.08 * pulse))
 	draw_arc(samples[samples.size() - 1], hw, 0.0, TAU, 32, edge_c, edge_w, true)
 	# Median strip (fixed world width, mirrors CityLayout.MEDIAN_W).
-	if road_median and road_width >= 660.0:
-		var med_poly := _ribbon_polygon(samples, normals, 130.0)
-		if med_poly.size() >= 3:
+	if road_median and road_width >= 990.0 * CityLayout.MAP_SCALE:
+		var med_poly := _ribbon_polygon(samples, normals, 195.0)
+		if _polygon_fillable(med_poly):
 			draw_colored_polygon(med_poly, Color(0.55, 0.55, 0.53, 0.55))
 	# Lane separators + center line hints (paint only, width stays master).
 	# Lane joints stay faint white; the center line uses the configured
@@ -2409,7 +3193,7 @@ func _draw_road_ghost(samples: PackedVector2Array, pulse: float) -> void:
 	if road_lanes > 1:
 		var lane_c := Color(1, 1, 1, 0.35 + 0.20 * pulse)
 		for k in range(1, road_lanes):
-			var off := -hw + road_width * float(k) / float(road_lanes)
+			var off := -paint_hw + road_width * float(k) / float(road_lanes)
 			# Skip the middle joint on even lane counts: the center line
 			# below covers it in the configured color.
 			if road_lanes % 2 == 0 and k == road_lanes / 2:
@@ -2428,7 +3212,7 @@ func _draw_road_cursor_ghost(center: Vector2, pulse: float) -> void:
 	# before the first click. Sidewalk total shows as an outer ring.
 	if placing_crosswalk:
 		return
-	var hw := road_width * 0.5
+	var hw := road_width * 0.5 + CityLayout.ROAD_SHOULDER_W
 	var edge_c := Color(1, 0.85, 0.2, 0.55 + 0.30 * pulse)
 	draw_circle(center, hw, Color(1, 0.85, 0.2, 0.14 + 0.08 * pulse))
 	draw_arc(center, hw, 0.0, TAU, 32, edge_c, _screen_width(2.0, 2.0), true)
@@ -2468,6 +3252,26 @@ func _highlight_hovered(c: Color) -> void:
 			if fpoly.size() >= 3:
 				fpoly.append(fpoly[0])
 				draw_polyline(fpoly, c, 5.0, true)
+			return
+	if city.has_method("island_at"):
+		var ii: int = city.island_at(_hover)
+		if ii >= 0 and city.get("islands") != null \
+				and ii < (city.get("islands") as Array).size():
+			var id: Dictionary = (city.get("islands") as Array)[ii]
+			var ipoly := CityLayout.surface_poly(id)
+			if ipoly.size() >= 3:
+				ipoly.append(ipoly[0])
+				draw_polyline(ipoly, c, 5.0, true)
+			return
+	if city.has_method("pavement_at"):
+		var pi: int = city.pavement_at(_hover)
+		if pi >= 0 and city.get("pavements") != null \
+				and pi < (city.get("pavements") as Array).size():
+			var pd: Dictionary = (city.get("pavements") as Array)[pi]
+			var ppoly := CityLayout.surface_poly(pd)
+			if ppoly.size() >= 3:
+				ppoly.append(ppoly[0])
+				draw_polyline(ppoly, c, 5.0, true)
 			return
 	if city.has_method("road_at"):
 		var idx: int = city.road_at(_hover)

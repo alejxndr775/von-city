@@ -1,13 +1,21 @@
 extends SceneTree
-## Headless load profiler: times each phase of the Detroit map build.
+## Headless load profiler: times each phase of a map build.
 ## Run: Godot_v4.7.2-stable_win64.exe --headless --path . --script res://profile_load.gd
 ## Staged across frames: nodes added in _initialize get _ready() before
 ## the first _process, so collision builds and deferred rebuilds are
 ## included like in the real game.
+##
+## The profiler disables City's own auto-load and loads exactly one map,
+## so TOTAL is the real one-load path (the old version loaded the shipped
+## default first and then threw it away before loading the target map,
+## inflating every phase that depended on the road frame).
 
 const CityScript := preload("res://city.gd")
 const City3DScript := preload("res://city_3d.gd")
 const TrafficScript := preload("res://traffic.gd")
+
+## Optional override: `-- res://large_city.json` profiles another map.
+var _map_path := "res://detroit_downtown.json"
 
 var _stage := 0
 var _t0 := 0
@@ -24,11 +32,15 @@ func _now() -> int:
 
 func _initialize() -> void:
 	_t0 = _now()
+	var args := OS.get_cmdline_user_args()
+	if args.size() > 0:
+		_map_path = String(args[0])
 	_holder = Node.new()
 	_holder.name = "ProfHolder"
 	root.add_child(_holder)
 	_city = CityScript.new()
 	_city.name = "City"
+	_city.set("autoload_default", false)
 	_holder.add_child(_city)
 	_city3d = City3DScript.new()
 	_city3d.name = "City3D"
@@ -36,10 +48,10 @@ func _initialize() -> void:
 	_traffic = TrafficScript.new()
 	_traffic.name = "Traffic"
 	_holder.add_child(_traffic)
-	var f := FileAccess.open("res://detroit_downtown.json", FileAccess.READ)
+	var f := FileAccess.open(_map_path, FileAccess.READ)
 	_parsed = JSON.parse_string(f.get_as_text())
 	f.close()
-	print("PROF setup+json_parse: %d ms" % (_now() - _t0))
+	print("PROF setup+json_parse: %d ms (%s)" % [_now() - _t0, _map_path])
 
 
 func _process(_delta: float) -> bool:
@@ -50,8 +62,6 @@ func _process(_delta: float) -> bool:
 	var t := _now()
 	match stage:
 		0:
-			print("PROF city_ready: %d ms (roads=%d buildings=%d)" % [
-				_now() - _t0, _city.roads.size(), _city.buildings.size()])
 			if _parsed is Dictionary:
 				_city.from_dict(_parsed)
 				print("PROF from_dict: %d ms (%d roads %d buildings)" % [
@@ -59,21 +69,24 @@ func _process(_delta: float) -> bool:
 			else:
 				print("PROF from_dict: SKIPPED (res:// parse failed)")
 		1:
-			var polys: Array = _city.get_road_polylines(60.0)
-			var npts := 0
-			for pd in polys:
-				npts += (pd["pts"] as PackedVector2Array).size()
-			print("PROF get_road_polylines: %d ms (%d verts)" % [_now() - t, npts])
-			var t2 := _now()
-			var junctions: Array = _city.get_junctions_for(polys)
-			print("PROF get_junctions_for: %d ms (%d junctions)" % [_now() - t2, junctions.size()])
-			t2 = _now()
-			var zebras: Array = _city.get_auto_crosswalks_for(polys, junctions)
-			print("PROF get_auto_crosswalks_for: %d ms (%d zebras)" % [_now() - t2, zebras.size()])
+			# City3D's _process runs its deferred/first build this frame or
+			# the next; the frame cache is built by that pass and shared with
+			# traffic/pedestrians. Report it rather than recomputing.
+			if not bool(_city3d.get("_built")):
+				if _now() - _t0 < 120000:
+					_stage = 1
+					return false
+				print("PROF city3d: NOT BUILT (timeout)")
+			else:
+				print("PROF city3d: built (see PROF-IN lines), %d ms total" % [
+					_now() - _t0])
+			var frame: Dictionary = _city.get_road_frame()
+			print("PROF road_frame: %d polylines %d junctions %d zebras %d median runs" % [
+				(frame["polys"] as Array).size(),
+				(frame["junctions"] as Array).size(),
+				(frame["zebras"] as Array).size(),
+				(frame["medians"] as Array).size()])
 		2:
-			_city3d._try_build()
-			print("PROF city3d_try_build: %d ms" % (_now() - t))
-		3:
 			_traffic._rebuild()
 			print("PROF traffic_rebuild: %d ms" % (_now() - t))
 			print("PROF TOTAL: %d ms" % (_now() - _t0))

@@ -6,8 +6,8 @@ via the Overpass API, projects lat/lon to the game's 2D world units at
 SCALE game units per meter, centers the bbox middle on world (0,0) -- the
 middle of the map -- and cuts everything outside the island polygon
 (island_shape.gd) so the import fits the map's shape instead of a bbox
-rectangle. Writes a von_city_map.json (version 6, matches city.gd
-from_dict()).
+rectangle. Writes a von_city_map.json (schema version 8, map_version 5,
+matches city.gd from_dict()).
 
 Usage:
     python osm_import.py [--out detroit_downtown.json] [--install]
@@ -30,15 +30,21 @@ import urllib.parse
 import urllib.request
 
 # Downtown Detroit centered on Campus Martius (42.331, -83.048).
-# Sized to cover the island gameplay area to scale: the island polygon is
-# ~288000 x 256000 game units, so at SCALE=60 that is ~4.8km (E-W) x ~4.3km
-# (N-S). The bbox below spans that footprint; convert() projects the bbox
-# center to world (0,0) and clips everything outside the island polygon so
-# the import fits the map's irregular shoreline instead of a bbox rectangle.
+# Sized to cover the central city footprint to scale: the island polygon is
+# now ~576000 x 511000 game units (1x world scale), so at SCALE=60 the bbox
+# below spans ~4.8km (E-W) x ~4.3km (N-S), the old city area inside the
+# larger island. convert() projects the bbox center to world (0,0) and clips
+# everything outside the island polygon so the import fits the map's
+# irregular shoreline instead of a bbox rectangle.
 DEFAULT_BBOX = (42.3119, -83.0771, 42.3501, -83.0189)  # south, west, north, east
 DEFAULT_CENTER = (42.331, -83.048)  # Campus Martius -> world (0,0)
 
-SCALE = 60.0  # game units per meter. 20x30m building -> 1200x1800u (matches 1400 preset)
+SCALE = 60.0  # game units per meter (1x). 20x30m building -> 1200x1800u
+# The importer authors in game units; the shipped map's lane width and
+# building-height heuristics are legacy 4x values, used as-is at 1x.
+WORLD_SCALE = 1.0
+LANE_W = 480.0 * WORLD_SCALE
+SIDEWALK_W = 390.0 * WORLD_SCALE
 
 OVERPASS_URLS = [
     "https://overpass-api.de/api/interpreter",
@@ -69,14 +75,16 @@ ROOFS = ["94969e", "a8856b", "8092a0", "99917f", "858c80"]
 
 ISLAND_SHAPE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                  "island_shape.gd")
-ISLAND_MAP_SCALE = 4.0
+ISLAND_MAP_SCALE = 8.0  # matches island_shape.gd MAP_SCALE (576k px island)
 
 
 def load_island_polygon(path=ISLAND_SHAPE_FILE):
-    """Parse the baked Vector2 list from island_shape.gd, scaled to world units.
+    """Parse the baked landmass rings from island_shape.gd, scaled to world.
 
-    Returns a list of (x, y) tuples centered on (0,0), or None when the
-    file cannot be read (caller then skips clipping).
+    The SVG bake now stores one PackedVector2Array per island; the import
+    clips to the largest ring (the main island), which is where the Detroit
+    bbox lands. Returns a list of (x, y) tuples centered on (0,0), or None
+    when the file cannot be read (caller then skips clipping).
     """
     import re
     try:
@@ -86,18 +94,21 @@ def load_island_polygon(path=ISLAND_SHAPE_FILE):
         print(f"island shape not found ({path}): {e}; skipping clip",
               file=sys.stderr)
         return None
-    pts = re.findall(r"Vector2\(\s*([^,]+?)\s*,\s*([^\)]+?)\s*\)", txt)
-    poly = []
-    for xs, ys in pts:
-        try:
-            poly.append((float(xs) * ISLAND_MAP_SCALE,
-                         float(ys) * ISLAND_MAP_SCALE))
-        except ValueError:
-            continue
-    if len(poly) < 3:
+    best = None
+    for block in re.findall(r"PackedVector2Array\(\[(.*?)\]\)", txt, re.S):
+        pts = re.findall(r"Vector2\(\s*([^,]+?)\s*,\s*([^\)]+?)\s*\)", block)
+        poly = []
+        for xs, ys in pts:
+            try:
+                poly.append((float(xs) * ISLAND_MAP_SCALE,
+                             float(ys) * ISLAND_MAP_SCALE))
+            except ValueError:
+                continue
+        if len(poly) >= 3 and (best is None or len(poly) > len(best)):
+            best = poly
+    if best is None:
         print("island shape parse failed; skipping clip", file=sys.stderr)
-        return None
-    return poly
+    return best
 
 
 def _point_in_poly(x, y, poly):
@@ -356,7 +367,7 @@ def convert(osm, bbox, island=None):
                 x2, y2 = pts[(i + 1) % len(pts)]
                 area += x1 * y2 - x2 * y1
             area = abs(area) * 0.5
-            if area < 5000.0:
+            if area < 5000.0 * WORLD_SCALE * WORLD_SCALE:
                 skipped["bldg"] += 1
                 continue
             xs = [p[0] for p in pts]
@@ -367,18 +378,19 @@ def convert(osm, bbox, island=None):
             if tags.get("height"):
                 try:
                     hm = float(str(tags["height"]).strip().rstrip("m ").split(";")[0])
-                    h = hm * 35.0
+                    h = hm * 35.0 * WORLD_SCALE
                 except ValueError:
                     h = None
             if h is None and tags.get("building:levels"):
                 try:
-                    h = float(str(tags["building:levels"]).split(";")[0]) * 90.0
+                    h = float(str(tags["building:levels"]).split(";")[0]) * 90.0 * WORLD_SCALE
                 except ValueError:
                     h = None
             if h is None:
                 area_m2 = area / (SCALE * SCALE)
-                h = 450.0 if area_m2 > 5000 else (350.0 if area_m2 > 1500 else 250.0)
-            h = max(60.0, min(900.0, h))
+                h = (450.0 if area_m2 > 5000
+                     else (350.0 if area_m2 > 1500 else 250.0)) * WORLD_SCALE
+            h = max(60.0 * WORLD_SCALE, min(900.0 * WORLD_SCALE, h))
             color = ROOFS[int(el.get("id", 0)) % len(ROOFS)]
             if island is not None:
                 # Cut buildings to the map shape: drop footprints fully
@@ -392,7 +404,8 @@ def convert(osm, bbox, island=None):
                     continue
             buildings.append({
                 "pos": [cx, cy],
-                "size": [max(sx, 200.0), max(sy, 200.0)],
+                "size": [max(sx, 200.0 * WORLD_SCALE),
+                         max(sy, 200.0 * WORLD_SCALE)],
                 "height": h,
                 "color": color,
                 "points": pts,
@@ -435,16 +448,10 @@ def convert(osm, bbox, island=None):
             bridge = str(tags.get("bridge", "")).lower() in ("yes", "true", "1", "viaduct")
             if bridge and layer <= 0:
                 layer = 1
-            # Lane width 320u (~5.3m): wide enough for the 275u-wide car
-            # visuals to pass with clearance, narrow enough that asphalt
-            # stays near the surveyed street (real lanes are ~3.5m). The
-            # old 550u/lane (~9.2m) rendered 2.5x too wide, so asphalt
-            # swallowed the surveyed building lines: 18% of imported
-            # building corners sat under road surface (e.g. the triangular
-            # Griswold garage, whose wall stands 14m from the avenue
-            # centerline -- correct in OSM, buried under 23m-halfwidth
-            # asphalt in-game). Clamps keep 1-lane alleys drivable.
-            width = max(320.0, min(2200.0, lanes * 320.0))
+            # Lane width follows the shipped map's 1x world scale
+            # (480u authored), matching its 960u two-lane streets.
+            # Clamps keep 1-lane alleys drivable.
+            width = max(LANE_W, min(3000.0 * WORLD_SCALE, lanes * LANE_W))
             if lanes <= 1:
                 center = "none"
             elif oneway:
@@ -485,21 +492,28 @@ def convert(osm, bbox, island=None):
                     "sidewalk": sidewalk,
                     "bridge": bridge,
                     "layer": layer,
-                    # OSM sidewalks ~4.3m rendered (260 x 1.25 game widen):
-                    # real downtown sidewalks, not the 8.75m default that
-                    # ate the setbacks of street-front buildings.
-                    "sidewalk_w": 260.0,
+                    # OSM sidewalks ~6.5m rendered (390 authored
+                    # x 1.25 game widen): real downtown sidewalks, not the
+                    # 8.75m default that ate the setbacks of street-front
+                    # buildings.
+                    "sidewalk_w": SIDEWALK_W,
+                    # Traffic direction (AI must not spawn oncoming cars on
+                    # a one-way street). Way point order is preserved; the
+                    # importer does not flip it, so +1 follows the OSM way.
+                    "oneway": bool(oneway),
+                    "oneway_dir": 1,
                 })
                 n_road_nodes += len(run)
     print(f"roads={len(roads)} (nodes={n_road_nodes}) buildings={len(buildings)} skipped={skipped}")
     return {
-        "version": 6,
+        "version": 8,
         "roads": roads,
         "buildings": buildings,
         "props": [],
         "crosswalks": [],
         "_meta": {
             "source": "OpenStreetMap (ODbL) via Overpass API",
+            "map_version": 5,
             "bbox": list(bbox),
             "bbox_name": "Downtown Detroit, MI (Campus Martius)",
             "center_latlon": [lat0, lon0],

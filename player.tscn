@@ -11,6 +11,9 @@
 [sub_resource type="CapsuleShape2D" id="cap"]
 radius = 15.0
 
+[sub_resource type="CircleShape2D" id="hurtbox_shape"]
+radius = 40.0
+
 [node name="Player" type="CharacterBody2D" unique_id=456801143]
 script = ExtResource("1")
 
@@ -47,6 +50,13 @@ position = Vector2(330, 0)
 
 [node name="Collision" type="CollisionShape2D" parent="." unique_id=1837985365]
 shape = SubResource("cap")
+
+[node name="Hurtbox" type="Area2D" parent="." unique_id=1837985366]
+collision_layer = 1
+collision_mask = 0
+
+[node name="HurtShape" type="CollisionShape2D" parent="Hurtbox" unique_id=1837985367]
+shape = SubResource("hurtbox_shape")
 
 [node name="Camera2D" type="Camera2D" parent="." unique_id=1612108894]
 zoom = Vector2(0.296, 0.296)

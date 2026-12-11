@@ -6,11 +6,19 @@ Example:
 
 The resulting HTML embeds the exported engine JavaScript, WASM, PCK, audio worklets,
 and other files produced by the web export. It can be distributed as one file.
+
+Size: the large payload files (WASM / PCK) are stored gzip-compressed and base64-encoded,
+then decompressed in the browser with the native ``DecompressionStream`` API before the
+engine sees them. Base64 inflates bytes by ~33 %, so the raw copy would be ~66 MB while
+the gzip copy is ~23 MB. Small files (audio worklets) stay uncompressed so the worklet
+shim can keep reading them synchronously. Pass ``--no-compress`` to store the old raw
+form for debugging.
 """
 from __future__ import annotations
 
 import argparse
 import base64
+import gzip
 import html
 import json
 import os
@@ -29,6 +37,12 @@ HREF_RE = re.compile(r"\bhref\s*=\s*([\"'])(.*?)\1", re.IGNORECASE | re.DOTALL)
 THREADS_RE = re.compile(r"\bGODOT_THREADS_ENABLED\s*=\s*(true|false)\s*;", re.IGNORECASE)
 CONFIG_RE = re.compile(r"\b(?:const|let|var)\s+GODOT_CONFIG\s*=\s*.*?;", re.DOTALL)
 ATTR_RE = re.compile(r"\b(src|href)\s*=\s*([\"'])(.*?)\2", re.IGNORECASE | re.DOTALL)
+
+# Files below this size are embedded raw: gzip's ~18 byte + base64 overhead per tiny
+# file is not worth an extra async decompression step (and the audio worklets must stay
+# synchronously readable by the addModule() shim).
+COMPRESS_MIN_BYTES = 32 * 1024
+COMPRESS_EXTENSIONS = {".wasm", ".pck", ".js", ".mjs", ".json", ".sample", ".fontdata"}
 
 # Files with these extensions may be embedded into src/href attributes as data URLs.
 IMAGE_MIME = {
@@ -70,14 +84,37 @@ def mime_for(name: str) -> str:
     return "application/octet-stream"
 
 
-def make_runtime_bootstrap(resources: dict[str, str]) -> str:
+def gzip_compress(data: bytes, *, level: int, backend: str) -> bytes:
+    """Return gzip bytes for one embedded file.
+
+    ``zlib`` (the default) is fast enough for a normal one-click build; ``zopfli`` is a
+    slow, exhaustive deflate optimizer (roughly 3–6 % smaller) for a release build.
+    """
+    if backend == "zopfli":
+        try:
+            import zopfli.gzip as zopfli_gzip
+        except ImportError as exc:  # pragma: no cover - depends on the local environment
+            raise RuntimeError(
+                "Zopfli compression needs the 'zopfli' Python package. Install it with "
+                "'pip install zopfli', or drop --zopfli."
+            ) from exc
+        # 5 iterations already captures the whole gain on this payload (the Emscripten
+        # WASM goes 10.05 -> 9.67 MB); 15 iterations saved only ~3 KB more at ~2.5x the
+        # build time, so keep the release build reasonably quick.
+        return zopfli_gzip.compress(data, numiterations=5, blocksplitting=True)
+    return gzip.compress(data, compresslevel=level, mtime=0)
+
+
+def make_runtime_bootstrap(resources: dict[str, str], compressed: set[str]) -> str:
     """Return the JS shim that serves embedded exports to Godot's usual loader."""
     payload = json.dumps(resources, separators=(",", ":"), ensure_ascii=True)
+    compressed_map = json.dumps({name: 1 for name in sorted(compressed)}, separators=(",", ":"))
     # The payload contains base64 strings only, so it is safe to place in a JS object.
     return r"""/* Godot single-file resource loader */
 (() => {
   'use strict';
   const __godotInlineFiles = PAYLOAD_PLACEHOLDER;
+  const __godotCompressedFiles = COMPRESSED_PLACEHOLDER;
   const __godotDecoded = new Map();
 
   function __godotName(value) {
@@ -95,12 +132,37 @@ def make_runtime_bootstrap(resources: dict[str, str]) -> str:
     }
   }
 
-  function __godotBytes(name) {
-    if (!Object.prototype.hasOwnProperty.call(__godotInlineFiles, name)) return null;
-    if (__godotDecoded.has(name)) return __godotDecoded.get(name);
+  function __godotBase64(name) {
     const binary = atob(__godotInlineFiles[name]);
     const bytes = new Uint8Array(binary.length);
     for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return bytes;
+  }
+
+  async function __godotGunzip(bytes) {
+    if (typeof DecompressionStream === 'undefined' || typeof Blob === 'undefined') {
+      throw new Error('This browser cannot decompress the embedded game data ' +
+        '(DecompressionStream is unavailable). Please use a current Chrome, Edge, Firefox or Safari.');
+    }
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+    return new Uint8Array(await new Response(stream).arrayBuffer());
+  }
+
+  // Synchronous path for tiny embedded files (the audio worklet source).
+  function __godotBytesSync(name) {
+    if (!Object.prototype.hasOwnProperty.call(__godotInlineFiles, name)) return null;
+    if (__godotDecoded.has(name)) return __godotDecoded.get(name);
+    if (__godotCompressedFiles[name]) return null;
+    const bytes = __godotBase64(name);
+    __godotDecoded.set(name, bytes);
+    return bytes;
+  }
+
+  async function __godotBytes(name) {
+    if (!Object.prototype.hasOwnProperty.call(__godotInlineFiles, name)) return null;
+    if (__godotDecoded.has(name)) return __godotDecoded.get(name);
+    let bytes = __godotBase64(name);
+    if (__godotCompressedFiles[name]) bytes = await __godotGunzip(bytes);
     __godotDecoded.set(name, bytes);
     return bytes;
   }
@@ -109,14 +171,16 @@ def make_runtime_bootstrap(resources: dict[str, str]) -> str:
   window.fetch = function(input, init) {
     const method = (init && init.method) || (input instanceof Request && input.method) || 'GET';
     const name = method.toUpperCase() === 'GET' ? __godotName(input) : '';
-    const bytes = name ? __godotBytes(name) : null;
-    if (bytes) {
-      return Promise.resolve(new Response(bytes.slice(), {
+    if (!name || !Object.prototype.hasOwnProperty.call(__godotInlineFiles, name)) {
+      return __godotOriginalFetch(input, init);
+    }
+    return __godotBytes(name).then(function(bytes) {
+      if (!bytes) return __godotOriginalFetch(input, init);
+      return new Response(bytes.slice(), {
         status: 200,
         headers: { 'Content-Type': __godotMime(name), 'Content-Length': String(bytes.byteLength) }
-      }));
-    }
-    return __godotOriginalFetch(input, init);
+      });
+    });
   };
 
   function __godotMime(name) {
@@ -139,7 +203,7 @@ def make_runtime_bootstrap(resources: dict[str, str]) -> str:
     proto.addModule = function(moduleUrl, options) {
       const name = __godotName(moduleUrl);
       const bytes = name && (name.endsWith('.audio.worklet.js') || name.endsWith('.audio.position.worklet.js'))
-        ? __godotBytes(name) : null;
+        ? __godotBytesSync(name) : null;
       if (bytes) {
         const source = new TextDecoder().decode(bytes);
         const blobUrl = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }));
@@ -166,7 +230,7 @@ def make_runtime_bootstrap(resources: dict[str, str]) -> str:
     console.warn('Could not patch Godot audio worklet loading:', err);
   }
 })();
-""".replace("PAYLOAD_PLACEHOLDER", payload)
+""".replace("PAYLOAD_PLACEHOLDER", payload).replace("COMPRESSED_PLACEHOLDER", compressed_map)
 
 
 def find_main_script(html_text: str, html_path: Path) -> tuple[str, Path]:
@@ -214,8 +278,19 @@ def inline_html_references(html_text: str, stage: Path, resource_names: set[str]
     return html_text, removed
 
 
-def bundle_export(stage: Path, output_path: Path, base_name: str = "game") -> tuple[int, int]:
-    """Bundle the files produced by a Godot Web export into a self-contained HTML."""
+def bundle_export(
+    stage: Path,
+    output_path: Path,
+    base_name: str = "game",
+    *,
+    compress: bool = True,
+    gzip_level: int = 9,
+    gzip_backend: str = "zlib",
+) -> tuple[int, int, int]:
+    """Bundle the files produced by a Godot Web export into a self-contained HTML.
+
+    Returns ``(final_html_bytes, embedded_file_count, total_payload_bytes)``.
+    """
     html_path = stage / f"{base_name}.html"
     if not html_path.is_file():
         raise RuntimeError(f"Godot export didn't create {html_path.name}.")
@@ -286,14 +361,26 @@ def bundle_export(stage: Path, output_path: Path, base_name: str = "game") -> tu
     skip_names.update(inlined_images)
 
     resources: dict[str, str] = {}
+    compressed: set[str] = set()
+    payload_bytes = 0
     for path in sorted(stage.iterdir()):
         if not path.is_file() or path.name in skip_names:
             continue
         # The primary JS file was inlined above. All other exported files become
         # embedded resources served by the shim, including PCK/WASM/audio worklets.
-        resources[path.name] = base64.b64encode(path.read_bytes()).decode("ascii")
+        data = path.read_bytes()
+        payload_bytes += len(data)
+        use_compression = (
+            compress
+            and len(data) >= COMPRESS_MIN_BYTES
+            and path.suffix.lower() in COMPRESS_EXTENSIONS
+        )
+        if use_compression:
+            data = gzip_compress(data, level=gzip_level, backend=gzip_backend)
+            compressed.add(path.name)
+        resources[path.name] = base64.b64encode(data).decode("ascii")
 
-    bootstrap = make_runtime_bootstrap(resources)
+    bootstrap = make_runtime_bootstrap(resources, compressed)
     config_match = CONFIG_RE.search(html_text)
     if not config_match:
         raise RuntimeError("Couldn't find GODOT_CONFIG in the generated HTML shell.")
@@ -301,7 +388,7 @@ def bundle_export(stage: Path, output_path: Path, base_name: str = "game") -> tu
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(html_text, encoding="utf-8")
-    return output_path.stat().st_size, len(resources)
+    return output_path.stat().st_size, len(resources), payload_bytes
 
 
 def locate_godot(explicit: str | None) -> str:
@@ -337,13 +424,39 @@ def main() -> int:
         default=None,
         help="Skip exporting and bundle an existing Web export folder instead (expects game.html/game.js/game.wasm/game.pck).",
     )
+    parser.add_argument(
+        "--no-compress",
+        action="store_true",
+        help="Embed the exported files raw (no gzip). Produces a much larger HTML; use for debugging only.",
+    )
+    parser.add_argument(
+        "--gzip-level",
+        type=int,
+        default=9,
+        choices=range(1, 10),
+        metavar="{1..9}",
+        help="gzip compression level for embedded files (default: 9).",
+    )
+    parser.add_argument(
+        "--zopfli",
+        action="store_true",
+        help="Use the slow zopfli deflate optimizer (needs 'pip install zopfli'); "
+        "roughly 3-6%% smaller than gzip level 9.",
+    )
     args = parser.parse_args()
+    gzip_backend = "zopfli" if args.zopfli else "zlib"
 
     output_path = Path(args.output).expanduser().resolve()
     try:
         if args.bundle_dir:
             stage = Path(args.bundle_dir).expanduser().resolve()
-            size, resource_count = bundle_export(stage, output_path)
+            size, resource_count, payload = bundle_export(
+                stage,
+                output_path,
+                compress=not args.no_compress,
+                gzip_level=args.gzip_level,
+                gzip_backend=gzip_backend,
+            )
         else:
             project = Path(args.project).expanduser().resolve()
             if not (project / "project.godot").is_file():
@@ -367,11 +480,22 @@ def main() -> int:
                 completed = subprocess.run(command, cwd=str(project), check=False)
                 if completed.returncode != 0:
                     raise RuntimeError(f"Godot export failed with exit code {completed.returncode}.")
-                size, resource_count = bundle_export(stage, output_path)
+                size, resource_count, payload = bundle_export(
+                    stage,
+                    output_path,
+                    compress=not args.no_compress,
+                    gzip_level=args.gzip_level,
+                    gzip_backend=gzip_backend,
+                )
 
         mib = size / (1024 * 1024)
+        payload_mib = payload / (1024 * 1024)
         print(f"Created: {output_path}")
         print(f"Size: {mib:.2f} MiB; embedded runtime files: {resource_count}")
+        if args.no_compress:
+            print(f"Uncompressed payload: {payload_mib:.2f} MiB (compression disabled).")
+        else:
+            print(f"Uncompressed payload: {payload_mib:.2f} MiB; gzip+base64 reduces it in the HTML.")
         print("This is a single HTML file; no adjacent .wasm/.pck/.js files are needed.")
         return 0
     except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
